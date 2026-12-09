@@ -21,19 +21,20 @@ Not yet published to crates.io; public APIs (including error types) may change b
 ## Example
 
 ```rust
-use isoline::{
-    ContourGrid, DEFAULT_MAX_CONTOUR_VERTICES, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT,
-    MvtLayer, MvtValue, encode_mvt_tile, march_contours,
-};
+use isoline::{ContourGrid, DEFAULT_MAX_CONTOUR_VERTICES, march_contours};
 
 let values = vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0];
-let bbox = [0.0, 0.0, f64::from(DEFAULT_MVT_EXTENT), f64::from(DEFAULT_MVT_EXTENT)];
+let extent = 4096.0;
+let bbox = [0.0, 0.0, extent, extent];
 let grid = ContourGrid::from_vertex_corners(bbox, 3, 3, values).unwrap();
 
 let levels = march_contours(&grid, &[5.0], DEFAULT_MAX_CONTOUR_VERTICES).unwrap();
 assert_eq!(levels.len(), 1);
 assert!(!levels[0].lines.is_empty());
 
+# #[cfg(feature = "mvt")]
+# {
+use isoline::{DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, MvtLayer, MvtValue, encode_mvt_tile};
 let mut layer = MvtLayer::new("contours", DEFAULT_MVT_EXTENT);
 layer.add_lines_clipped(
     None,
@@ -43,6 +44,7 @@ layer.add_lines_clipped(
 );
 let tile: Vec<u8> = encode_mvt_tile(&[layer]);
 assert!(!tile.is_empty());
+# }
 ```
 
 `march_isobands` and `polygonize_grid` take the same `ContourGrid`. Use `ContourGrid::from_pixel_centers` or `from_pixel_classes` for pixel-is-area rasters, and pass `max_vertices = 0` to disable the vertex cap.

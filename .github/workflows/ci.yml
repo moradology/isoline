@@ -51,9 +51,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # README doctests use the default `mvt` feature, so only lib + integration tests here.
-      - run: cargo test --no-default-features --lib --tests
-      - run: cargo test --no-default-features --features geo-types --lib --tests
+      # Includes README doctests (the MVT part of the example is cfg-gated).
+      - run: cargo test --no-default-features
+      - run: cargo test --no-default-features --features geo-types
 
   msrv:
     runs-on: ubuntu-latest
