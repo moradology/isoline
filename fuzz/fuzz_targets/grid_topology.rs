@@ -316,6 +316,9 @@ fn check_contours(input: &Input, w: usize, h: usize, vals: &[f64], levels: &[f64
         .expect("unlimited contours must succeed");
     let finite: Vec<f64> = levels.iter().copied().filter(|z| z.is_finite()).collect();
     let mut out_vertices = 0;
+    // Output segments are a lower bound on the segments charged to the edge budget (chaining
+    // and de-duplication only ever merge or drop segments).
+    let mut out_edges = 0;
     let mut li = 0;
     for level in &full {
         // Output levels are a subsequence of the finite requested levels, in order.
@@ -326,6 +329,7 @@ fn check_contours(input: &Input, w: usize, h: usize, vals: &[f64], levels: &[f64
         assert!(!level.lines.is_empty());
         for line in &level.lines {
             out_vertices += line.len();
+            out_edges += line.len() - 1;
             assert!(line.len() >= 2);
             assert!(
                 line.windows(2).all(|s| s[0] != s[1]),
@@ -348,6 +352,7 @@ fn check_contours(input: &Input, w: usize, h: usize, vals: &[f64], levels: &[f64
     if let Ok(capped) = march_contours_with_limits(&g, levels, lim) {
         assert_eq!(capped, full);
         assert!(!exceeds(out_vertices, lim.max_vertices));
+        assert!(!exceeds(out_edges, lim.max_edges), "edge cap ignored");
     }
 }
 
@@ -356,6 +361,7 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
     let full = march_isobands_with_limits(&g, breaks, ExtractLimits::UNLIMITED)
         .expect("unlimited isobands must succeed");
     let mut out_vertices = 0;
+    let mut out_edges = 0;
     let mut total_area = 0.0;
     for band in &full {
         assert!(band.min_elevation < band.max_elevation);
@@ -365,6 +371,7 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
             for (ri, ring) in poly.iter().enumerate() {
                 check_ring_closed(ring);
                 out_vertices += ring.len();
+                out_edges += ring.len() - 1;
                 let a = 0.5 * shoelace_2x_f64(&ring[..ring.len() - 1]);
                 if ri == 0 {
                     assert!(a > 0.0, "isoband exterior must be CW in Y-down");
@@ -410,6 +417,7 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
     if let Ok(capped) = march_isobands_with_limits(&g, breaks, lim) {
         assert_eq!(capped, full);
         assert!(!exceeds(out_vertices, lim.max_vertices));
+        assert!(!exceeds(out_edges, lim.max_edges), "edge cap ignored");
     }
 }
 
