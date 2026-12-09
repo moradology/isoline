@@ -5,13 +5,18 @@
 
 use std::collections::HashMap;
 
-use super::contours::{CellEdge, ContourGrid, EdgeAxis, EdgeKey, interp_edge, level_segments};
+use super::contours::{
+    CellEdge, ContourGrid, EdgeAxis, EdgeBudget, EdgeKey, ExtractLimits, cap_or_unlimited,
+    interp_edge, level_segments,
+};
 use super::mvt::shoelace_2x_f64;
 
 /// Extracted filled polygon bands for interval `[min_elevation, max_elevation)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IsobandLevel {
+    /// Inclusive lower threshold of the band.
     pub min_elevation: f64,
+    /// Exclusive upper threshold of the band.
     pub max_elevation: f64,
     /// Polygons `[exterior, hole1, hole2, ...]`; every ring is closed (`first == last`).
     pub polygons: Vec<Vec<Vec<[f64; 2]>>>,
@@ -51,11 +56,26 @@ struct DirSeg {
 ///
 /// `breaks` should be strictly increasing finite thresholds. Returns one [`IsobandLevel`] per
 /// non-empty band `[lo, hi)`, with exterior rings and nested holes cleanly grouped.
-/// Passing `max_vertices == 0` disables the vertex cap (unlimited).
+/// Passing `max_vertices == 0` disables the vertex cap (unlimited). The intermediate segment
+/// budget is derived via [`ExtractLimits::from_max_vertices`]; use
+/// [`march_isobands_with_limits`] to set it explicitly.
 pub fn march_isobands(
     grid: &ContourGrid,
     breaks: &[f64],
     max_vertices: usize,
+) -> Result<Vec<IsobandLevel>, String> {
+    march_isobands_with_limits(grid, breaks, ExtractLimits::from_max_vertices(max_vertices))
+}
+
+/// [`march_isobands`] with explicit vertex and intermediate-segment caps.
+///
+/// Directed band-boundary segments are charged against `limits.max_edges` (and, since every
+/// segment becomes at least one output vertex, against `limits.max_vertices`) as they are
+/// collected, so noisy grids fail before the full segment graph is materialized.
+pub fn march_isobands_with_limits(
+    grid: &ContourGrid,
+    breaks: &[f64],
+    limits: ExtractLimits,
 ) -> Result<Vec<IsobandLevel>, String> {
     grid.validate_backing_slice(2)?;
     if breaks.len() < 2 {
@@ -63,11 +83,8 @@ pub fn march_isobands(
     }
     let w = grid.width;
     let h = grid.height;
-    let max_verts = if max_vertices == 0 {
-        usize::MAX
-    } else {
-        max_vertices
-    };
+    let max_verts = cap_or_unlimited(limits.max_vertices);
+    let mut budget = EdgeBudget::new(limits, "isoband", true);
 
     let cell_cols = w - 1;
     let cell_rows = h - 1;
@@ -94,6 +111,7 @@ pub fn march_isobands(
         }
         let mut segs: Vec<DirSeg> = Vec::new();
         let mut out_adj: HashMap<TopoVertex, Vec<usize>> = HashMap::new();
+        let pushed = std::cell::Cell::new(0usize);
 
         let mut push_seg = |u: TopoVertex,
                             v: TopoVertex,
@@ -104,6 +122,7 @@ pub fn march_isobands(
             if u == v {
                 return;
             }
+            pushed.set(pushed.get() + 1);
             let idx = segs.len();
             segs.push(DirSeg {
                 u,
@@ -337,6 +356,7 @@ pub fn march_isobands(
                         _ => {}
                     }
                 }
+                budget.charge(pushed.replace(0))?;
             }
         }
 

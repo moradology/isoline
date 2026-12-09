@@ -196,3 +196,152 @@ fn malformed_contour_grid_struct_literals_return_err_without_panicking() {
     assert!(crate::march_isobands(&zero, &[0.0, 1.0], 0).is_err());
     assert!(crate::polygonize_grid(&zero, 0).unwrap().is_empty());
 }
+
+fn checkerboard(n: usize) -> Vec<f64> {
+    (0..n * n).map(|i| ((i / n + i % n) % 2) as f64).collect()
+}
+
+#[test]
+fn bbox_validation_rejects_nonfinite_collapsed_inverted_and_overflowing_extents() {
+    let vals = || vec![0.0; 4];
+    type Ctor = fn([f64; 4], usize, usize, Vec<f64>) -> Result<ContourGrid, GridError>;
+    let ctors: [Ctor; 3] = [
+        ContourGrid::try_from_pixel_centers,
+        ContourGrid::try_from_pixel_classes,
+        ContourGrid::try_from_vertex_corners,
+    ];
+    for ctor in ctors {
+        assert!(ctor([0.0, 0.0, 2.0, 2.0], 2, 2, vals()).is_ok());
+        for bad in [
+            [f64::NAN, 0.0, 2.0, 2.0],
+            [0.0, f64::NEG_INFINITY, 2.0, 2.0],
+            [0.0, 0.0, f64::INFINITY, 2.0],
+            [0.0, 0.0, 2.0, f64::NAN],
+        ] {
+            assert!(matches!(
+                ctor(bad, 2, 2, vals()),
+                Err(GridError::NonFiniteBbox { .. })
+            ));
+        }
+        for bad in [
+            [1.0, 0.0, 1.0, 2.0], // zero width
+            [0.0, 1.0, 2.0, 1.0], // zero height
+            [2.0, 0.0, 0.0, 2.0], // inverted x
+            [0.0, 2.0, 2.0, 0.0], // inverted y
+        ] {
+            assert!(matches!(
+                ctor(bad, 2, 2, vals()),
+                Err(GridError::EmptyExtent { .. })
+            ));
+        }
+        // Extent overflows f64 -> infinite cell size.
+        assert!(matches!(
+            ctor([-f64::MAX, 0.0, f64::MAX, 2.0], 2, 2, vals()),
+            Err(GridError::InvalidCellSize { .. })
+        ));
+        // Subnormal extent underflows to a zero cell size.
+        assert!(matches!(
+            ctor([0.0, 0.0, 2.0, f64::from_bits(1)], 4, 4, vec![0.0; 16]),
+            Err(GridError::InvalidCellSize { .. })
+        ));
+        // Cell size below the f64 resolution at the bbox magnitude collapses adjacent nodes.
+        assert!(matches!(
+            ctor([1e17, 0.0, 1e17 + 16.0, 2.0], 2, 2, vals()),
+            Err(GridError::InvalidCellSize { .. })
+        ));
+    }
+    // The legacy String-error constructors apply the same validation.
+    assert!(ContourGrid::from_pixel_centers([0.0, 0.0, 0.0, 2.0], 2, 2, vals()).is_err());
+    assert!(ContourGrid::from_pixel_classes([0.0, 0.0, f64::NAN, 2.0], 2, 2, vals()).is_err());
+    assert!(ContourGrid::from_vertex_corners([0.0, 0.0, 2.0, -1.0], 2, 2, vals()).is_err());
+}
+
+#[test]
+fn grid_dimension_validation_returns_typed_errors() {
+    let bbox = [0.0, 0.0, 1.0, 1.0];
+    assert_eq!(
+        ContourGrid::try_from_pixel_centers(bbox, 1, 2, vec![0.0; 2]).unwrap_err(),
+        GridError::TooSmall {
+            width: 1,
+            height: 2,
+            min_side: 2
+        }
+    );
+    assert_eq!(
+        ContourGrid::try_from_pixel_classes(bbox, 0, 0, Vec::new()).unwrap_err(),
+        GridError::TooSmall {
+            width: 0,
+            height: 0,
+            min_side: 1
+        }
+    );
+    assert_eq!(
+        ContourGrid::try_from_vertex_corners(bbox, 2, 2, vec![0.0; 3]).unwrap_err(),
+        GridError::LengthMismatch {
+            len: 3,
+            width: 2,
+            height: 2
+        }
+    );
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        ContourGrid::try_from_pixel_classes(bbox, usize::MAX, 1, Vec::new()).unwrap_err(),
+        GridError::TooLarge {
+            width: usize::MAX,
+            height: 1
+        }
+    );
+}
+
+#[test]
+fn checkerboard_contours_fail_during_segment_collection() {
+    let n = 256;
+    let grid =
+        ContourGrid::from_vertex_corners([0.0, 0.0, n as f64, n as f64], n, n, checkerboard(n))
+            .unwrap();
+    // Edge cap alone (vertex cap disabled) must trip during collection.
+    let err = march_contours_with_limits(
+        &grid,
+        &[0.5],
+        ExtractLimits {
+            max_vertices: 0,
+            max_edges: 1_000,
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("edge count exceeds cap (1000)"), "{err}");
+    // Legacy vertex cap also trips early (every segment yields >= 1 vertex).
+    let err = march_contours(&grid, &[0.5], 1_000).unwrap_err();
+    assert!(err.contains("vertex count exceeds cap (1000)"), "{err}");
+    // Unlimited still succeeds on a small checkerboard.
+    let small =
+        ContourGrid::from_vertex_corners([0.0, 0.0, 8.0, 8.0], 8, 8, checkerboard(8)).unwrap();
+    assert!(
+        !march_contours_with_limits(&small, &[0.5], ExtractLimits::UNLIMITED)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn extract_limits_derive_edge_budget_from_vertex_cap() {
+    assert_eq!(
+        ExtractLimits::from_max_vertices(10),
+        ExtractLimits {
+            max_vertices: 10,
+            max_edges: 10 * DEFAULT_EDGES_PER_VERTEX
+        }
+    );
+    assert_eq!(
+        ExtractLimits::from_max_vertices(0),
+        ExtractLimits::UNLIMITED
+    );
+    assert_eq!(
+        ExtractLimits::from_max_vertices(usize::MAX).max_edges,
+        usize::MAX
+    );
+    assert_eq!(
+        ExtractLimits::default().max_vertices,
+        DEFAULT_MAX_CONTOUR_VERTICES
+    );
+}

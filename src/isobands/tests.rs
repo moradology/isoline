@@ -84,3 +84,23 @@ fn saddle_and_double_saddle_isobands_conserve_area_with_zero_gaps() {
         "double-saddle area {total_area} != 1.0"
     );
 }
+
+#[test]
+fn checkerboard_isobands_fail_during_segment_collection() {
+    let n = 256;
+    let vals = (0..n * n).map(|i| ((i / n + i % n) % 2) as f64).collect();
+    let grid =
+        ContourGrid::from_vertex_corners([0.0, 0.0, n as f64, n as f64], n, n, vals).unwrap();
+    let err = march_isobands_with_limits(
+        &grid,
+        &[0.5, 2.0],
+        ExtractLimits {
+            max_vertices: 0,
+            max_edges: 1_000,
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("edge count exceeds cap (1000)"), "{err}");
+    let err = march_isobands(&grid, &[0.5, 2.0], 1_000).unwrap_err();
+    assert!(err.contains("vertex count exceeds cap (1000)"), "{err}");
+}

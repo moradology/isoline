@@ -6,13 +6,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::contours::ContourGrid;
+use super::contours::{ContourGrid, EdgeBudget, ExtractLimits, cap_or_unlimited};
 use super::isobands::nest_rings;
-use super::mvt::shoelace_2x_i64;
+use super::mvt::shoelace_2x_i128;
 
 /// Extracted polygon collection for a single discrete raster class value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PolygonizedClass {
+    /// Discrete class ID (finite pixel value rounded to `i64`).
     pub value: i64,
     /// Polygons `[exterior, hole1, hole2, ...]`; every ring is closed (`first == last`).
     pub polygons: Vec<Vec<Vec<[f64; 2]>>>,
@@ -22,10 +23,25 @@ pub struct PolygonizedClass {
 ///
 /// Non-finite (`NaN` / `±inf`) cells are treated as nodata and excluded. Finite values are
 /// rounded to `i64` class IDs and returned sorted ascending by `value`.
-/// Passing `max_vertices == 0` disables the vertex cap (unlimited).
+/// Passing `max_vertices == 0` disables the vertex cap (unlimited). The directed pixel-edge
+/// budget is derived via [`ExtractLimits::from_max_vertices`]
+/// (`max_vertices * DEFAULT_EDGES_PER_VERTEX`); use [`polygonize_grid_with_limits`] to set it
+/// explicitly.
 pub fn polygonize_grid(
     grid: &ContourGrid,
     max_vertices: usize,
+) -> Result<Vec<PolygonizedClass>, String> {
+    polygonize_grid_with_limits(grid, ExtractLimits::from_max_vertices(max_vertices))
+}
+
+/// [`polygonize_grid`] with explicit vertex and directed pixel-edge caps.
+///
+/// Directed pixel-corner edges are charged against `limits.max_edges` while they are collected,
+/// so adversarial rasters (e.g. a checkerboard, four edges per pixel) fail with bounded peak
+/// memory instead of materializing the full edge graph before the vertex cap is checked.
+pub fn polygonize_grid_with_limits(
+    grid: &ContourGrid,
+    limits: ExtractLimits,
 ) -> Result<Vec<PolygonizedClass>, String> {
     grid.validate_backing_slice(0)?;
     let w = grid.width;
@@ -33,11 +49,15 @@ pub fn polygonize_grid(
     if w == 0 || h == 0 {
         return Ok(Vec::new());
     }
-    let max_verts = if max_vertices == 0 {
-        usize::MAX
-    } else {
-        max_vertices
-    };
+    // Pixel-corner coordinates (`0..=w`, `0..=h`) are traced as `i32` for exact shoelace areas.
+    if i32::try_from(w).is_err() || i32::try_from(h).is_err() {
+        return Err(format!(
+            "polygonize grid dimensions {w}x{h} exceed the i32 corner index range"
+        ));
+    }
+    let max_vertices = limits.max_vertices;
+    let max_verts = cap_or_unlimited(max_vertices);
+    let mut budget = EdgeBudget::new(limits, "polygonize", false);
 
     let mut classes: Vec<Option<i64>> = Vec::with_capacity(w * h);
     for &v in &grid.values {
@@ -59,6 +79,7 @@ pub fn polygonize_grid(
             };
             let cc = c as u32;
             let edges = by_class.entry(cls).or_default();
+            let before = edges.len();
             // Top
             if r == 0 || classes[(r - 1) * w + c] != Some(cls) {
                 edges.push(([cc, rr], [cc + 1, rr]));
@@ -75,6 +96,7 @@ pub fn polygonize_grid(
             if c == 0 || classes[r * w + (c - 1)] != Some(cls) {
                 edges.push(([cc, rr + 1], [cc, rr]));
             }
+            budget.charge(edges.len() - before)?;
         }
     }
 
@@ -119,7 +141,7 @@ pub fn polygonize_grid(
             if simplified.len() < 3 {
                 return Ok(());
             }
-            let area2 = shoelace_2x_i64(&simplified);
+            let area2 = shoelace_2x_i128(&simplified);
             if area2 == 0 {
                 return Ok(());
             }

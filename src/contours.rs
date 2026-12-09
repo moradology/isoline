@@ -8,10 +8,231 @@ use std::collections::HashMap;
 /// Default hard cap on contour output vertices per request to prevent DoS on noisy grids.
 pub const DEFAULT_MAX_CONTOUR_VERTICES: usize = 500_000;
 
+/// Multiplier applied to a vertex cap to derive the default intermediate edge budget
+/// (see [`ExtractLimits::from_max_vertices`]).
+///
+/// Polygonization collects one directed pixel edge per boundary pixel side before collinear
+/// runs are merged, so the edge count can legitimately exceed the final vertex count. Eight
+/// edges per output vertex leaves room for long straight runs while still bounding peak memory.
+pub const DEFAULT_EDGES_PER_VERTEX: usize = 8;
+
+/// Resource caps for grid extraction. A cap of `0` disables that cap (unlimited).
+///
+/// The edge budget is charged while intermediate segments / directed pixel edges are being
+/// collected, so adversarial inputs (e.g. a checkerboard) fail with bounded peak memory
+/// instead of building the full edge graph before the vertex cap is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExtractLimits {
+    /// Maximum total output vertices across all levels / classes (`0` = unlimited).
+    pub max_vertices: usize,
+    /// Maximum total intermediate edges (marching-squares segments or directed pixel edges)
+    /// held in memory across all levels / classes (`0` = unlimited).
+    pub max_edges: usize,
+}
+
+impl ExtractLimits {
+    /// No vertex or edge cap.
+    pub const UNLIMITED: Self = Self {
+        max_vertices: 0,
+        max_edges: 0,
+    };
+
+    /// Derive limits from a vertex cap, using an edge budget of
+    /// `max_vertices * DEFAULT_EDGES_PER_VERTEX` (`0` keeps both caps disabled).
+    ///
+    /// This is what [`march_contours`], [`crate::march_isobands`], and
+    /// [`crate::polygonize_grid`] use for their `max_vertices` argument.
+    pub const fn from_max_vertices(max_vertices: usize) -> Self {
+        Self {
+            max_vertices,
+            max_edges: max_vertices.saturating_mul(DEFAULT_EDGES_PER_VERTEX),
+        }
+    }
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self::from_max_vertices(DEFAULT_MAX_CONTOUR_VERTICES)
+    }
+}
+
+#[inline]
+pub(crate) const fn cap_or_unlimited(cap: usize) -> usize {
+    if cap == 0 { usize::MAX } else { cap }
+}
+
+/// Running edge budget charged during intermediate edge collection.
+pub(crate) struct EdgeBudget {
+    used: usize,
+    max_edges: usize,
+    /// Whether every collected edge is guaranteed to become at least one output vertex, in
+    /// which case exceeding `max_vertices` is also a certain (early) vertex-cap failure.
+    vertex_floor: Option<usize>,
+    what: &'static str,
+    limits: ExtractLimits,
+}
+
+impl EdgeBudget {
+    pub(crate) fn new(limits: ExtractLimits, what: &'static str, edges_are_vertices: bool) -> Self {
+        Self {
+            used: 0,
+            max_edges: cap_or_unlimited(limits.max_edges),
+            vertex_floor: edges_are_vertices.then_some(cap_or_unlimited(limits.max_vertices)),
+            what,
+            limits,
+        }
+    }
+
+    /// Charge `n` newly collected edges, failing as soon as a cap is exceeded.
+    #[inline]
+    pub(crate) fn charge(&mut self, n: usize) -> Result<(), String> {
+        self.used = self.used.saturating_add(n);
+        if self.used > self.max_edges {
+            return Err(format!(
+                "{} edge count exceeds cap ({}); increase increment or reduce bbox/max_size",
+                self.what, self.limits.max_edges
+            ));
+        }
+        if let Some(max_verts) = self.vertex_floor
+            && self.used > max_verts
+        {
+            return Err(format!(
+                "{} vertex count exceeds cap ({}); increase increment or reduce bbox/max_size",
+                self.what, self.limits.max_vertices
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Typed validation error returned by the `ContourGrid::try_*` constructors.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum GridError {
+    /// Grid dimensions are below the minimum this constructor accepts.
+    TooSmall {
+        /// Requested width.
+        width: usize,
+        /// Requested height.
+        height: usize,
+        /// Minimum accepted size on each axis.
+        min_side: usize,
+    },
+    /// A grid dimension exceeds the supported `u32` index range.
+    TooLarge {
+        /// Requested width.
+        width: usize,
+        /// Requested height.
+        height: usize,
+    },
+    /// `values.len()` does not equal `width * height`.
+    LengthMismatch {
+        /// Supplied value count.
+        len: usize,
+        /// Requested width.
+        width: usize,
+        /// Requested height.
+        height: usize,
+    },
+    /// A bbox coordinate is `NaN` or infinite.
+    NonFiniteBbox {
+        /// Offending `[minx, miny, maxx, maxy]`.
+        bbox: [f64; 4],
+    },
+    /// The bbox has zero or negative width or height (`maxx <= minx` or `maxy <= miny`).
+    EmptyExtent {
+        /// Offending `[minx, miny, maxx, maxy]`.
+        bbox: [f64; 4],
+    },
+    /// The derived cell size is non-finite (extent overflows `f64`), zero, or too small to
+    /// separate adjacent nodes at the bbox's coordinate magnitude.
+    InvalidCellSize {
+        /// Derived X step per column.
+        step_x: f64,
+        /// Derived Y step per row (as a positive magnitude).
+        step_y: f64,
+    },
+}
+
+impl std::fmt::Display for GridError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooSmall {
+                width,
+                height,
+                min_side,
+            } => write!(
+                f,
+                "contour grid must be at least {min_side}x{min_side} (got {width}x{height})"
+            ),
+            Self::TooLarge { width, height } => write!(
+                f,
+                "contour grid dimensions {width}x{height} exceed the u32 index range"
+            ),
+            Self::LengthMismatch { len, width, height } => {
+                write!(f, "contour grid value length {len} != {width} * {height}")
+            }
+            Self::NonFiniteBbox { bbox } => write!(f, "grid bbox {bbox:?} is not finite"),
+            Self::EmptyExtent { bbox } => write!(
+                f,
+                "grid bbox {bbox:?} must have positive width and height (maxx > minx, maxy > miny)"
+            ),
+            Self::InvalidCellSize { step_x, step_y } => write!(
+                f,
+                "grid cell size {step_x} x {step_y} must be finite, nonzero, and resolvable at the bbox magnitude"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GridError {}
+
+fn check_dims(width: usize, height: usize, min_side: usize, len: usize) -> Result<(), GridError> {
+    if width < min_side || height < min_side {
+        return Err(GridError::TooSmall {
+            width,
+            height,
+            min_side,
+        });
+    }
+    if u32::try_from(width).is_err() || u32::try_from(height).is_err() {
+        return Err(GridError::TooLarge { width, height });
+    }
+    if width.checked_mul(height) != Some(len) {
+        return Err(GridError::LengthMismatch { len, width, height });
+    }
+    Ok(())
+}
+
+/// Validate `bbox` and derive `(step_x, step_y)` magnitudes for `cols x rows` cells.
+fn bbox_steps(bbox: [f64; 4], cols: usize, rows: usize) -> Result<(f64, f64), GridError> {
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return Err(GridError::NonFiniteBbox { bbox });
+    }
+    let [minx, miny, maxx, maxy] = bbox;
+    if !(maxx > minx && maxy > miny) {
+        return Err(GridError::EmptyExtent { bbox });
+    }
+    let dx = (maxx - minx) / (cols as f64);
+    let dy = (maxy - miny) / (rows as f64);
+    let resolvable = |step: f64, lo: f64, hi: f64| {
+        step.is_finite() && step > 0.0 && step > lo.abs().max(hi.abs()) * f64::EPSILON
+    };
+    if !(resolvable(dx, minx, maxx) && resolvable(dy, miny, maxy)) {
+        return Err(GridError::InvalidCellSize {
+            step_x: dx,
+            step_y: dy,
+        });
+    }
+    Ok((dx, dy))
+}
+
 /// Regular 2-D row-major grid of elevation/scalar values with affine origin and cell step.
 #[derive(Debug, Clone)]
 pub struct ContourGrid {
+    /// Number of columns (nodes per row).
     pub width: usize,
+    /// Number of rows.
     pub height: usize,
     /// X coordinate of node `(col=0, row=0)`.
     pub origin_x: f64,
@@ -28,18 +249,29 @@ pub struct ContourGrid {
 impl ContourGrid {
     /// Wrap a `width x height` raster rendered over `bbox = [minx, miny, maxx, maxy]`
     /// following GDAL's `(col + 0.5, row + 0.5)` pixel-center convention (#734 §1).
+    ///
+    /// See [`Self::try_from_pixel_centers`] for the typed-error variant and validation rules.
     pub fn from_pixel_centers(
         bbox: [f64; 4],
         width: usize,
         height: usize,
         values: Vec<f64>,
     ) -> Result<Self, String> {
-        if width < 2 || height < 2 {
-            return Err(format!(
-                "contour grid must be at least 2x2 (got {width}x{height})"
-            ));
-        }
-        Self::from_pixel_classes(bbox, width, height, values)
+        Self::try_from_pixel_centers(bbox, width, height, values).map_err(|e| e.to_string())
+    }
+
+    /// Typed-error variant of [`Self::from_pixel_centers`]; requires at least a 2x2 grid.
+    ///
+    /// The bbox must be finite with `maxx > minx` and `maxy > miny`, and the derived cell size
+    /// must be finite, nonzero, and resolvable at the bbox's coordinate magnitude.
+    pub fn try_from_pixel_centers(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f64>,
+    ) -> Result<Self, GridError> {
+        check_dims(width, height, 2, values.len())?;
+        Self::try_from_pixel_classes(bbox, width, height, values)
     }
 
     /// Like [`Self::from_pixel_centers`] but accepts any non-empty grid, including a single row
@@ -50,19 +282,19 @@ impl ContourGrid {
         height: usize,
         values: Vec<f64>,
     ) -> Result<Self, String> {
-        if width == 0 || height == 0 {
-            return Err(format!(
-                "pixel grid must be non-empty (got {width}x{height})"
-            ));
-        }
-        if values.len() != width.saturating_mul(height) {
-            return Err(format!(
-                "contour grid value length {} != {width} * {height}",
-                values.len()
-            ));
-        }
-        let dx = (bbox[2] - bbox[0]) / (width as f64);
-        let dy = (bbox[3] - bbox[1]) / (height as f64);
+        Self::try_from_pixel_classes(bbox, width, height, values).map_err(|e| e.to_string())
+    }
+
+    /// Typed-error variant of [`Self::from_pixel_classes`]; requires a non-empty grid and the
+    /// same bbox validation as [`Self::try_from_pixel_centers`].
+    pub fn try_from_pixel_classes(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f64>,
+    ) -> Result<Self, GridError> {
+        check_dims(width, height, 1, values.len())?;
+        let (dx, dy) = bbox_steps(bbox, width, height)?;
         Ok(Self {
             width,
             height,
@@ -82,19 +314,19 @@ impl ContourGrid {
         height: usize,
         values: Vec<f64>,
     ) -> Result<Self, String> {
-        if width < 2 || height < 2 {
-            return Err(format!(
-                "contour vertex grid must be at least 2x2 (got {width}x{height})"
-            ));
-        }
-        if values.len() != width.saturating_mul(height) {
-            return Err(format!(
-                "contour grid value length {} != {width} * {height}",
-                values.len()
-            ));
-        }
-        let dx = (bbox[2] - bbox[0]) / ((width - 1) as f64);
-        let dy = (bbox[3] - bbox[1]) / ((height - 1) as f64);
+        Self::try_from_vertex_corners(bbox, width, height, values).map_err(|e| e.to_string())
+    }
+
+    /// Typed-error variant of [`Self::from_vertex_corners`]; requires at least a 2x2 lattice
+    /// and the same bbox validation as [`Self::try_from_pixel_centers`].
+    pub fn try_from_vertex_corners(
+        bbox: [f64; 4],
+        width: usize,
+        height: usize,
+        values: Vec<f64>,
+    ) -> Result<Self, GridError> {
+        check_dims(width, height, 2, values.len())?;
+        let (dx, dy) = bbox_steps(bbox, width - 1, height - 1)?;
         Ok(Self {
             width,
             height,
@@ -142,6 +374,13 @@ impl ContourGrid {
                 self.width, self.height
             ));
         }
+        if u32::try_from(self.width).is_err() || u32::try_from(self.height).is_err() {
+            return Err(GridError::TooLarge {
+                width: self.width,
+                height: self.height,
+            }
+            .to_string());
+        }
         let Some(expected) = self.width.checked_mul(self.height) else {
             return Err(format!(
                 "contour grid dimensions {}x{} overflow usize",
@@ -163,6 +402,7 @@ impl ContourGrid {
 /// Extracted contour polylines/rings for a single elevation level `z`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContourLevel {
+    /// Threshold value `z` this level was extracted at.
     pub elevation: f64,
     /// Connected chains `[ [x, y], ... ]`; closed interior loops satisfy `first == last`.
     pub lines: Vec<Vec<[f64; 2]>>,
@@ -274,20 +514,32 @@ struct Segment {
 /// March all requested `levels` across `grid` and stitch segments into topological chains,
 /// enforcing `max_vertices` to keep noisy grids bounded.
 ///
-/// Passing `max_vertices == 0` disables the vertex cap (unlimited).
+/// Passing `max_vertices == 0` disables the vertex cap (unlimited). The intermediate segment
+/// budget is derived via [`ExtractLimits::from_max_vertices`]; use
+/// [`march_contours_with_limits`] to set it explicitly.
 pub fn march_contours(
     grid: &ContourGrid,
     levels: &[f64],
     max_vertices: usize,
 ) -> Result<Vec<ContourLevel>, String> {
+    march_contours_with_limits(grid, levels, ExtractLimits::from_max_vertices(max_vertices))
+}
+
+/// [`march_contours`] with explicit vertex and intermediate-segment caps.
+///
+/// Segments are charged against `limits.max_edges` (and, since every segment becomes at least
+/// one output vertex, against `limits.max_vertices`) as they are collected, so noisy grids fail
+/// before the full segment graph is materialized.
+pub fn march_contours_with_limits(
+    grid: &ContourGrid,
+    levels: &[f64],
+    limits: ExtractLimits,
+) -> Result<Vec<ContourLevel>, String> {
     grid.validate_backing_slice(2)?;
     let w = grid.width;
     let h = grid.height;
-    let max_verts = if max_vertices == 0 {
-        usize::MAX
-    } else {
-        max_vertices
-    };
+    let max_verts = cap_or_unlimited(limits.max_vertices);
+    let mut budget = EdgeBudget::new(limits, "contour", true);
 
     let mut out = Vec::with_capacity(levels.len());
     let mut total_vertices = 0usize;
@@ -375,6 +627,7 @@ pub fn march_contours(
                     continue;
                 }
 
+                let before = segs.len();
                 let mut push_pair = |ea: CellEdge, eb: CellEdge| {
                     let (k0, p0) = edge_vertex(ea, c, r, tl, tr, br, bl);
                     let (k1, p1) = edge_vertex(eb, c, r, tl, tr, br, bl);
@@ -390,6 +643,7 @@ pub fn march_contours(
                 };
 
                 level_segments(mask, [tl, tr, br, bl], z, &mut push_pair);
+                budget.charge(segs.len() - before)?;
             }
         }
 

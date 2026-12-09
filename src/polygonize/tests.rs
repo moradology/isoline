@@ -111,3 +111,41 @@ fn polygonize_nested_islands_holes_and_nodata_on_pixel_corners() {
     let c2_hole = (shoelace_2x_f64(&classes[1].polygons[0][1][..4]) * 0.5).abs();
     assert!((c2_ext - c2_hole - 8.0).abs() < 1e-12);
 }
+
+#[test]
+fn checkerboard_polygonize_fails_during_edge_collection() {
+    let n = 512;
+    let vals = (0..n * n).map(|i| ((i / n + i % n) % 2) as f64).collect();
+    let grid = ContourGrid::from_pixel_classes([0.0, 0.0, n as f64, n as f64], n, n, vals).unwrap();
+    // A checkerboard yields 4 directed edges per pixel (~1M here); the budget must trip first.
+    let err = polygonize_grid_with_limits(
+        &grid,
+        ExtractLimits {
+            max_vertices: 0,
+            max_edges: 1_000,
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("edge count exceeds cap (1000)"), "{err}");
+    // Legacy entry point derives the edge budget from the vertex cap.
+    let err = polygonize_grid(&grid, 1_000).unwrap_err();
+    assert!(
+        err.contains(&format!(
+            "edge count exceeds cap ({})",
+            1_000 * crate::DEFAULT_EDGES_PER_VERTEX
+        )),
+        "{err}"
+    );
+}
+
+#[test]
+fn polygonize_edge_budget_does_not_reject_simple_large_regions() {
+    // A single 300x300 class has 1200 boundary edges but only 5 output vertices.
+    let n = 300;
+    let grid =
+        ContourGrid::from_pixel_classes([0.0, 0.0, n as f64, n as f64], n, n, vec![7.0; n * n])
+            .unwrap();
+    let classes = polygonize_grid(&grid, 1_000).unwrap();
+    assert_eq!(classes.len(), 1);
+    assert_eq!(classes[0].polygons[0][0].len(), 5);
+}

@@ -8,14 +8,17 @@ pub mod mvt;
 pub mod polygonize;
 mod varint;
 
-pub use contours::{ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours};
-pub use isobands::{IsobandLevel, march_isobands};
+pub use contours::{
+    ContourGrid, ContourLevel, DEFAULT_EDGES_PER_VERTEX, DEFAULT_MAX_CONTOUR_VERTICES,
+    ExtractLimits, GridError, march_contours, march_contours_with_limits,
+};
+pub use isobands::{IsobandLevel, march_isobands, march_isobands_with_limits};
 pub use mvt::{
     DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue,
     encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt, orient_ring_y_up, shoelace_2x_f64,
-    shoelace_2x_i64,
+    shoelace_2x_i64, shoelace_2x_i128,
 };
-pub use polygonize::{PolygonizedClass, polygonize_grid};
+pub use polygonize::{PolygonizedClass, polygonize_grid, polygonize_grid_with_limits};
 
 /// Choose the smallest positive turn from the backward edge in Y-down grid coordinates.
 fn take_rightmost_unvisited(

@@ -322,19 +322,65 @@ pub(crate) const fn command_integer(cmd: u32, count: u32) -> u32 {
 
 /// Signed `2 * area` in integer coordinates via the shoelace formula:
 /// `> 0` is CW in Y-down screen space (`0..4096`), `< 0` is CCW in Y-down screen space.
+///
+/// Accumulates in `i128` so full-range `i32` coordinates cannot overflow, then saturates to
+/// `i64`; the sign (orientation) is always exact. Use [`shoelace_2x_i128`] for the exact value.
 #[inline]
 pub fn shoelace_2x_i64(ring: &[[i32; 2]]) -> i64 {
+    let area2 = shoelace_2x_i128(ring);
+    i64::try_from(area2).unwrap_or(if area2 < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// Exact signed `2 * area` in integer coordinates via the shoelace formula, accumulated in
+/// `i128` (cannot overflow for any `i32` ring shorter than `2^62` vertices).
+///
+/// `> 0` is CW in Y-down screen space, `< 0` is CCW in Y-down screen space.
+#[inline]
+pub fn shoelace_2x_i128(ring: &[[i32; 2]]) -> i128 {
     let n = ring.len();
     if n < 3 {
         return 0;
     }
-    let mut sum = 0i64;
+    let mut sum = 0i128;
     for i in 0..n {
         let a = ring[i];
         let b = ring[(i + 1) % n];
-        sum += i64::from(a[0]) * i64::from(b[1]) - i64::from(b[0]) * i64::from(a[1]);
+        sum += i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1]);
     }
     sum
+}
+
+/// Integer cross product `(b - a) x (c - b)` computed in `i128` (exact for any `i32` inputs).
+#[inline]
+pub(crate) fn turn_cross_i128(a: [i32; 2], b: [i32; 2], c: [i32; 2]) -> i128 {
+    let dx1 = i128::from(b[0]) - i128::from(a[0]);
+    let dy1 = i128::from(b[1]) - i128::from(a[1]);
+    let dx2 = i128::from(c[0]) - i128::from(b[0]);
+    let dy2 = i128::from(c[1]) - i128::from(b[1]);
+    dx1 * dy2 - dy1 * dx2
+}
+
+/// Largest magnitude of a quantized MVT coordinate. Keeping every coordinate (and the implicit
+/// `(0, 0)` cursor origin) inside `[-MVT_COORD_LIMIT, MVT_COORD_LIMIT]` guarantees every
+/// `MoveTo` / `LineTo` delta fits the `i32` zigzag parameter encoding.
+pub(crate) const MVT_COORD_LIMIT: i32 = (1 << 30) - 1;
+
+/// Clip window `[min_b, max_b]` (applied to both axes) for `extent` / `buffer`, clamped to
+/// `±MVT_COORD_LIMIT` so no delta between two in-window points can overflow `i32`.
+fn clip_window(extent: u32, buffer: i32) -> (f64, f64) {
+    let limit = f64::from(MVT_COORD_LIMIT);
+    let min_b = (-f64::from(buffer)).clamp(-limit, limit);
+    let max_b = (f64::from(extent) + f64::from(buffer)).clamp(-limit, limit);
+    (min_b, max_b)
+}
+
+/// MVT delta `to - from`, computed in `i64`. Callers keep coordinates inside
+/// `±MVT_COORD_LIMIT`, so the result always fits `i32`; saturate defensively otherwise.
+#[inline]
+fn delta_i32(to: i32, from: i32) -> i32 {
+    let d = i64::from(to) - i64::from(from);
+    debug_assert!(i32::try_from(d).is_ok(), "MVT delta {d} overflows i32");
+    d.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Signed `2 * area` in floating-point coordinates via the shoelace formula.
@@ -611,11 +657,7 @@ pub(crate) fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
             let prev = dedup[(i + n - 1) % n];
             let curr = dedup[i];
             let next = dedup[(i + 1) % n];
-            let dx1 = i64::from(curr[0]) - i64::from(prev[0]);
-            let dy1 = i64::from(curr[1]) - i64::from(prev[1]);
-            let dx2 = i64::from(next[0]) - i64::from(curr[0]);
-            let dy2 = i64::from(next[1]) - i64::from(curr[1]);
-            if dx1 * dy2 - dy1 * dx2 == 0 {
+            if turn_cross_i128(prev, curr, next) == 0 {
                 changed = true;
                 continue;
             }
@@ -629,16 +671,18 @@ pub(crate) fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
             break;
         }
     }
-    if shoelace_2x_i64(&pts) == 0 {
+    if shoelace_2x_i128(&pts) == 0 {
         return Vec::new();
     }
     pts
 }
 
 /// Quantize, clip to `[-buffer, extent + buffer]`, sanitize, and encode MVT `LineString` commands.
+///
+/// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
+/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values.
 pub fn encode_lines_mvt(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Vec<u32> {
-    let min_b = -f64::from(buffer);
-    let max_b = f64::from(extent) + f64::from(buffer);
+    let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
@@ -655,16 +699,16 @@ pub fn encode_lines_mvt(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Ve
             }
             // MoveTo(1)
             cmds.push(command_integer(CMD_MOVE_TO, 1));
-            cmds.push(zigzag_i32(clean[0][0] - cx));
-            cmds.push(zigzag_i32(clean[0][1] - cy));
+            cmds.push(zigzag_i32(delta_i32(clean[0][0], cx)));
+            cmds.push(zigzag_i32(delta_i32(clean[0][1], cy)));
             cx = clean[0][0];
             cy = clean[0][1];
 
             // LineTo(len - 1)
             cmds.push(command_integer(CMD_LINE_TO, (clean.len() - 1) as u32));
             for &[px, py] in &clean[1..] {
-                let dx = px - cx;
-                let dy = py - cy;
+                let dx = delta_i32(px, cx);
+                let dy = delta_i32(py, cy);
                 debug_assert!(dx != 0 || dy != 0, "MVT LineTo(0, 0) forbidden");
                 cmds.push(zigzag_i32(dx));
                 cmds.push(zigzag_i32(dy));
@@ -678,9 +722,11 @@ pub fn encode_lines_mvt(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Ve
 
 /// Quantize, Sutherland-Hodgman clip to `[-buffer, extent + buffer]`, sanitize, orient
 /// (MVT 2.1 §4.3.4.4 Y-down: CW exterior `area > 0`, CCW hole `area < 0`), and encode `Polygon` commands.
+///
+/// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
+/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values.
 pub fn encode_polygons_mvt(polygons: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer: i32) -> Vec<u32> {
-    let min_b = -f64::from(buffer);
-    let max_b = f64::from(extent) + f64::from(buffer);
+    let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
@@ -697,7 +743,7 @@ pub fn encode_polygons_mvt(polygons: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer:
             if ring.first() == ring.last() {
                 ring.pop();
             }
-            let area = shoelace_2x_i64(&ring);
+            let area = shoelace_2x_i128(&ring);
             if area == 0 {
                 if i == 0 {
                     break;
@@ -712,7 +758,7 @@ pub fn encode_polygons_mvt(polygons: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer:
         let (ext_components, sanitized_holes): (Vec<_>, Vec<_>) =
             split_clip_bridge_rings(rings, min_b as i32, max_b as i32)
                 .into_iter()
-                .partition(|ring| shoelace_2x_i64(ring) > 0);
+                .partition(|ring| shoelace_2x_i128(ring) > 0);
 
         if ext_components.len() == 1 {
             emit_ring_cmds(&ext_components[0], &mut cmds, &mut cx, &mut cy);
@@ -897,7 +943,7 @@ fn split_clip_bridge_rings(
 
     let emit_if_valid = |pts: &[[i32; 2]], out: &mut Vec<Vec<[i32; 2]>>| {
         let clean = sanitize_int_ring(pts);
-        if clean.len() >= 3 && shoelace_2x_i64(&clean) != 0 {
+        if clean.len() >= 3 && shoelace_2x_i128(&clean) != 0 {
             out.push(clean);
         }
     };
@@ -955,10 +1001,10 @@ fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
     for i in 0..n {
         // Exact integer point-on-segment check so vertices snapped onto a ring's edge are
         // recognized as on the boundary (half-open ray-casting excludes right/top edges).
-        let cross = (i64::from(pt[0]) - i64::from(ring[j][0]))
-            * (i64::from(ring[i][1]) - i64::from(ring[j][1]))
-            - (i64::from(pt[1]) - i64::from(ring[j][1]))
-                * (i64::from(ring[i][0]) - i64::from(ring[j][0]));
+        let cross = (i128::from(pt[0]) - i128::from(ring[j][0]))
+            * (i128::from(ring[i][1]) - i128::from(ring[j][1]))
+            - (i128::from(pt[1]) - i128::from(ring[j][1]))
+                * (i128::from(ring[i][0]) - i128::from(ring[j][0]));
         if cross == 0
             && pt[0] >= ring[i][0].min(ring[j][0])
             && pt[0] <= ring[i][0].max(ring[j][0])
@@ -982,16 +1028,16 @@ fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
 fn emit_ring_cmds(ring: &[[i32; 2]], cmds: &mut Vec<u32>, cx: &mut i32, cy: &mut i32) {
     // MoveTo(1)
     cmds.push(command_integer(CMD_MOVE_TO, 1));
-    cmds.push(zigzag_i32(ring[0][0] - *cx));
-    cmds.push(zigzag_i32(ring[0][1] - *cy));
+    cmds.push(zigzag_i32(delta_i32(ring[0][0], *cx)));
+    cmds.push(zigzag_i32(delta_i32(ring[0][1], *cy)));
     *cx = ring[0][0];
     *cy = ring[0][1];
 
     // LineTo(ring.len() - 1)
     cmds.push(command_integer(CMD_LINE_TO, (ring.len() - 1) as u32));
     for &[px, py] in &ring[1..] {
-        let dx = px - *cx;
-        let dy = py - *cy;
+        let dx = delta_i32(px, *cx);
+        let dy = delta_i32(py, *cy);
         debug_assert!(dx != 0 || dy != 0, "MVT polygon LineTo(0, 0) forbidden");
         cmds.push(zigzag_i32(dx));
         cmds.push(zigzag_i32(dy));

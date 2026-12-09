@@ -392,3 +392,86 @@ fn polygon_clipper_enforces_buffer_bounds_cw_exterior_ccw_hole_and_cursor_persis
     let max_y = rings[1].iter().map(|p| p[1]).max().unwrap();
     assert_eq!((min_x, max_x, min_y, max_y), (500, 1500, 500, 1500));
 }
+
+#[test]
+fn shoelace_accumulates_full_i32_range_without_overflow() {
+    let (lo, hi) = (i32::MIN, i32::MAX);
+    let square = [[lo, lo], [hi, lo], [hi, hi], [lo, hi]];
+    let side = i128::from(hi) - i128::from(lo);
+    assert_eq!(shoelace_2x_i128(&square), 2 * side * side);
+    assert_eq!(shoelace_2x_i64(&square), i64::MAX);
+    let mut reversed = square;
+    reversed.reverse();
+    assert_eq!(shoelace_2x_i128(&reversed), -2 * side * side);
+    assert_eq!(shoelace_2x_i64(&reversed), i64::MIN);
+    // In-range results are exact.
+    assert_eq!(shoelace_2x_i64(&[[0, 0], [4, 0], [4, 4], [0, 4]]), 32);
+}
+
+#[test]
+fn integer_ring_predicates_handle_extreme_coordinates() {
+    let (lo, hi) = (i32::MIN, i32::MAX);
+    let tri = [[lo, lo], [hi, lo], [lo, hi]];
+    assert_eq!(sanitize_int_ring(&tri), tri.to_vec());
+    assert!(point_in_or_on_int_ring([0, lo], &tri));
+    assert!(point_in_or_on_int_ring([lo + 1, lo + 1], &tri));
+    assert!(!point_in_or_on_int_ring([hi, hi], &tri));
+}
+
+/// Decode `LineString` geometry with `i64` cursor arithmetic (no wrap-around).
+fn decode_lines_i64(geom: &[u32]) -> Vec<Vec<[i64; 2]>> {
+    let mut lines = Vec::new();
+    let (mut cx, mut cy) = (0i64, 0i64);
+    let mut i = 0;
+    while i < geom.len() {
+        let (cmd, count) = (geom[i] & 7, (geom[i] >> 3) as usize);
+        i += 1;
+        if cmd == CMD_MOVE_TO {
+            lines.push(Vec::new());
+        }
+        for _ in 0..count {
+            cx += i64::from(unzigzag_i32(geom[i]));
+            cy += i64::from(unzigzag_i32(geom[i + 1]));
+            i += 2;
+            lines.last_mut().unwrap().push([cx, cy]);
+        }
+    }
+    lines
+}
+
+#[test]
+fn extreme_extent_and_buffer_keep_deltas_within_i32() {
+    let limit = i64::from(MVT_COORD_LIMIT);
+    let lines = vec![
+        vec![[-1e12, -1e12], [1e12, 1e12]],
+        vec![[1e12, -1e12], [-1e12, 1e12]],
+    ];
+    let geom = encode_lines_mvt(&lines, u32::MAX, i32::MAX);
+    let decoded = decode_lines_i64(&geom);
+    assert_eq!(
+        decoded,
+        vec![
+            vec![[-limit, -limit], [limit, limit]],
+            vec![[limit, -limit], [-limit, limit]],
+        ]
+    );
+
+    let square = vec![vec![
+        [-1e12, -1e12],
+        [1e12, -1e12],
+        [1e12, 1e12],
+        [-1e12, 1e12],
+        [-1e12, -1e12],
+    ]];
+    let geom = encode_polygons_mvt(&[square], u32::MAX, i32::MAX);
+    let rings = decode_polygon_rings(&geom);
+    assert_eq!(rings.len(), 1);
+    assert_eq!(rings[0].len(), 4);
+    assert!(shoelace_2x_i128(&rings[0]) > 0, "exterior must stay CW");
+    for p in &rings[0] {
+        assert!(p.iter().all(|v| v.abs() == MVT_COORD_LIMIT));
+    }
+
+    // A buffer of i32::MIN inverts the clip window: nothing is emitted, nothing overflows.
+    assert!(encode_lines_mvt(&lines, 0, i32::MIN).is_empty());
+}
