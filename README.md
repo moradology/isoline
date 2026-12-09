@@ -1,14 +1,19 @@
-# isoline
+# `isoline`
 
-Raster-to-vector extraction for gridded data, in pure Rust with no dependencies.
+**Contours, isobands, polygonization, and Mapbox Vector Tile encoding from raster grids, in pure Rust with zero dependencies.** Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-- **Contours** – watertight marching-squares isolines; neighbouring tiles that share boundary vertices produce no topological gaps.
-- **Isobands** – filled `[lo, hi)` bands with exterior rings and nested holes grouped into polygons.
-- **Polygonize** – GDAL-style polygonization of categorical rasters along exact pixel edges (nodata = non-finite).
-- **MVT encoding** – quantize, clip, sanitize and orient geometry straight into Mapbox Vector Tile 2.1 protobuf, with no protobuf dependency.
-- `#![forbid(unsafe_code)]`, zero dependencies, builds for `wasm32-unknown-unknown`.
+Not yet published to crates.io; public APIs (including error types) may change before a first release.
 
-## Quickstart
+## What it does
+
+- **Contours (`march_contours`)**: marching-squares isolines with consistent edge keying so neighboring tiles sharing boundary vertices line up without gaps.
+- **Isobands (`march_isobands`)**: filled `[lo, hi)` polygons with exterior rings and nested holes.
+- **Polygonize (`polygonize_grid`)**: GDAL-style polygonization of categorical rasters along pixel edges (non-finite values are treated as nodata).
+- **MVT encoding (`MvtLayer`, `encode_mvt_tile`)**: clips, quantizes, orients, and writes Mapbox Vector Tile 2.1 protobuf bytes directly with no protobuf dependency.
+
+`#![forbid(unsafe_code)]`, zero dependencies, compiles to `wasm32-unknown-unknown`.
+
+## Example
 
 ```rust
 use isoline::{
@@ -16,17 +21,14 @@ use isoline::{
     MvtLayer, MvtValue, encode_mvt_tile, march_contours,
 };
 
-// A 3x3 lattice of vertex samples (a single peak) spanning a 4096-unit tile.
 let values = vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0];
 let bbox = [0.0, 0.0, f64::from(DEFAULT_MVT_EXTENT), f64::from(DEFAULT_MVT_EXTENT)];
 let grid = ContourGrid::from_vertex_corners(bbox, 3, 3, values).unwrap();
 
-// Trace the 5.0 contour.
 let levels = march_contours(&grid, &[5.0], DEFAULT_MAX_CONTOUR_VERTICES).unwrap();
 assert_eq!(levels.len(), 1);
 assert!(!levels[0].lines.is_empty());
 
-// Encode it as an MVT tile.
 let mut layer = MvtLayer::new("contours", DEFAULT_MVT_EXTENT);
 layer.add_lines_clipped(
     None,
@@ -38,15 +40,12 @@ let tile: Vec<u8> = encode_mvt_tile(&[layer]);
 assert!(!tile.is_empty());
 ```
 
-`march_isobands` and `polygonize_grid` take the same `ContourGrid`; use
-`ContourGrid::from_pixel_centers` / `from_pixel_classes` for pixel-is-area rasters.
-Pass `max_vertices = 0` to disable the vertex cap.
+`march_isobands` and `polygonize_grid` take the same `ContourGrid`. Use `ContourGrid::from_pixel_centers` or `from_pixel_classes` for pixel-is-area rasters, and pass `max_vertices = 0` to disable the vertex cap.
 
-## WASM
+## What this is not
 
-The crate has no dependencies and no platform-specific code, and is checked in CI
-against `wasm32-unknown-unknown`.
+No GeoTIFF I/O, no CRS reprojection, and no MVT decoder. Errors are currently `String` (left as-is from `cogzilla` for now; expect a typed error enum before 0.1 on crates.io). If you only need standalone marching squares into GeoJSON, `contour` is simpler; if you only need general MVT encoding without raster extraction, use an MVT crate directly.
 
 ## License
 
-MIT
+[MIT](LICENSE)
