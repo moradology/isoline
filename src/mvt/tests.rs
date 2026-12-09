@@ -475,3 +475,47 @@ fn extreme_extent_and_buffer_keep_deltas_within_i32() {
     // A buffer of i32::MIN inverts the clip window: nothing is emitted, nothing overflows.
     assert!(encode_lines_mvt(&lines, 0, i32::MIN).is_empty());
 }
+
+#[test]
+fn non_finite_and_overflowing_vertices_never_leave_the_clip_window() {
+    let lines = vec![vec![
+        [10.0, 10.0],
+        [20.0, 10.0],
+        [f64::NAN, 5.0],
+        [30.0, 30.0],
+        [40.0, 30.0],
+        [f64::INFINITY, f64::NEG_INFINITY],
+    ]];
+    let geom = encode_lines_mvt(&lines, 100, 0);
+    let decoded = decode_lines_i64(&geom);
+    assert_eq!(
+        decoded,
+        vec![vec![[10, 10], [20, 10]], vec![[30, 30], [40, 30]]]
+    );
+
+    // Segment deltas that overflow f64 must not produce NaN -> (0, 0) vertices.
+    let lines = vec![vec![[-f64::MAX, 50.0], [f64::MAX, 50.0]]];
+    for line in decode_lines_i64(&encode_lines_mvt(&lines, 100, -10)) {
+        for p in line {
+            assert!(
+                (10..=90).contains(&p[0]) && (10..=90).contains(&p[1]),
+                "{p:?}"
+            );
+        }
+    }
+    let polys = vec![vec![vec![
+        [-f64::MAX, -f64::MAX],
+        [f64::MAX, -f64::MAX],
+        [f64::NAN, 0.0],
+        [f64::MAX, f64::MAX],
+        [-f64::MAX, f64::MAX],
+    ]]];
+    for ring in decode_polygon_rings(&encode_polygons_mvt(&polys, 100, -10)) {
+        for p in ring {
+            assert!(
+                (10..=90).contains(&p[0]) && (10..=90).contains(&p[1]),
+                "{p:?}"
+            );
+        }
+    }
+}

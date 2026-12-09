@@ -7,6 +7,7 @@
 //! - `Feature { optional uint64 id = 1; repeated uint32 tags = 2 [packed]; optional GeomType type = 3; repeated uint32 geometry = 4 [packed] }`
 //! - `Value { string_value = 1; float_value = 2; double_value = 3; int_value = 4; uint_value = 5; sint_value = 6; bool_value = 7 }`
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub use crate::geom::{orient_ring_y_up, shoelace_2x_f64, shoelace_2x_i64, shoelace_2x_i128};
@@ -364,6 +365,22 @@ fn clip_window(extent: u32, buffer: i32) -> (f64, f64) {
     (min_b, max_b)
 }
 
+#[inline]
+fn is_finite_point(p: [f64; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+/// Round a clipped point onto the integer grid, clamped into the clip window. Returns `None`
+/// for non-finite results (e.g. from extent-overflowing input segments).
+#[inline]
+fn quantize(p: [f64; 2], min_b: f64, max_b: f64) -> Option<[i32; 2]> {
+    if !is_finite_point(p) {
+        return None;
+    }
+    let q = |v: f64| v.round().max(min_b).min(max_b) as i32;
+    Some([q(p[0]), q(p[1])])
+}
+
 /// MVT delta `to - from`, computed in `i64`. Callers keep coordinates inside
 /// `±MVT_COORD_LIMIT`, so the result always fits `i32`; saturate defensively otherwise.
 #[inline]
@@ -630,18 +647,23 @@ pub(crate) fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
 /// Quantize, clip to `[-buffer, extent + buffer]`, sanitize, and encode MVT `LineString` commands.
 ///
 /// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
-/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values.
+/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values. Non-finite
+/// vertices split the line.
 pub fn encode_lines_mvt(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
 
-    for line in lines {
-        for piece in clip_polyline_rect(line, min_b, min_b, max_b, max_b) {
+    // Non-finite vertices split a line into separately clipped runs.
+    let runs = lines
+        .iter()
+        .flat_map(|line| line.split(|p| !is_finite_point(*p)));
+    for run in runs {
+        for piece in clip_polyline_rect(run, min_b, min_b, max_b, max_b) {
             let quantized: Vec<[i32; 2]> = piece
                 .into_iter()
-                .map(|[x, y]| [x.round() as i32, y.round() as i32])
+                .filter_map(|p| quantize(p, min_b, max_b))
                 .collect();
             let clean = sanitize_int_line(&quantized);
             if clean.len() < 2 {
@@ -674,7 +696,8 @@ pub fn encode_lines_mvt(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Ve
 /// (MVT 2.1 §4.3.4.4 Y-down: CW exterior `area > 0`, CCW hole `area < 0`), and encode `Polygon` commands.
 ///
 /// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
-/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values.
+/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values. Non-finite
+/// vertices are dropped.
 pub fn encode_polygons_mvt(polygons: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer: i32) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
@@ -684,10 +707,20 @@ pub fn encode_polygons_mvt(polygons: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer:
     for poly in polygons {
         let mut rings = Vec::with_capacity(poly.len());
         for (i, raw) in poly.iter().enumerate() {
-            let clipped = sutherland_hodgman_clip_ring(raw, min_b, min_b, max_b, max_b);
+            let finite: Cow<'_, [[f64; 2]]> = if raw.iter().all(|&p| is_finite_point(p)) {
+                Cow::Borrowed(raw)
+            } else {
+                Cow::Owned(
+                    raw.iter()
+                        .copied()
+                        .filter(|&p| is_finite_point(p))
+                        .collect(),
+                )
+            };
+            let clipped = sutherland_hodgman_clip_ring(&finite, min_b, min_b, max_b, max_b);
             let mut ring: Vec<_> = clipped
                 .into_iter()
-                .map(|[x, y]| [x.round() as i32, y.round() as i32])
+                .filter_map(|p| quantize(p, min_b, max_b))
                 .collect();
             ring.dedup();
             if ring.first() == ring.last() {

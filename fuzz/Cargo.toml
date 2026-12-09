@@ -1,0 +1,31 @@
+[package]
+name = "isoline-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+isoline = { path = ".." }
+
+# Keep the fuzz crate out of any parent workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "grid_topology"
+path = "fuzz_targets/grid_topology.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mvt_geometry"
+path = "fuzz_targets/mvt_geometry.rs"
+test = false
+doc = false
+bench = false
