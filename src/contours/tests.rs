@@ -244,9 +244,14 @@ fn bbox_validation_rejects_nonfinite_collapsed_inverted_and_overflowing_extents(
             ctor([0.0, 0.0, 2.0, f64::from_bits(1)], 4, 4, vec![0.0; 16]),
             Err(GridError::InvalidCellSize { .. })
         ));
+        // Nodes exactly one ulp apart (2^52 and 2^52 + 1) are representable and must be accepted.
+        let big = 4_503_599_627_370_496.0_f64;
+        assert!(
+            ContourGrid::try_from_vertex_corners([big, 0.0, big + 1.0, 2.0], 2, 2, vals()).is_ok()
+        );
         // Cell size below the f64 resolution at the bbox magnitude collapses adjacent nodes.
         assert!(matches!(
-            ctor([1e17, 0.0, 1e17 + 16.0, 2.0], 2, 2, vals()),
+            ctor([1e17, 0.0, 1e17 + 16.0, 2.0], 4, 4, vec![0.0; 16]),
             Err(GridError::InvalidCellSize { .. })
         ));
     }

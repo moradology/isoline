@@ -216,7 +216,7 @@ fn bbox_steps(bbox: [f64; 4], cols: usize, rows: usize) -> Result<(f64, f64), Gr
     let dx = (maxx - minx) / (cols as f64);
     let dy = (maxy - miny) / (rows as f64);
     let resolvable = |step: f64, lo: f64, hi: f64| {
-        step.is_finite() && step > 0.0 && step > lo.abs().max(hi.abs()) * f64::EPSILON
+        step.is_finite() && step > 0.0 && step > lo.abs().max(hi.abs()) * (f64::EPSILON / 2.0)
     };
     if !(resolvable(dx, minx, maxx) && resolvable(dy, miny, maxy)) {
         return Err(GridError::InvalidCellSize {
