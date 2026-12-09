@@ -94,7 +94,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Packaged files exclude fuzz/ and CI config
+        shell: bash
         run: |
+          set -euo pipefail
           cargo package --list --allow-dirty | tee files.txt
           ! grep -E '^(fuzz/|\.github/)' files.txt
 
