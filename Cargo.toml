@@ -1,0 +1,13 @@
+[package]
+name = "isoline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/moradology/isoline"
+description = "Watertight marching-squares contours, nested isobands, GDAL-style polygonize, and direct Mapbox Vector Tile encoding from raster grids. Pure Rust, WASM-ready."
+readme = "README.md"
+keywords = ["gis", "contour", "isoline", "mvt", "raster"]
+categories = ["science::geo", "algorithms", "wasm"]
+
+[dependencies]
