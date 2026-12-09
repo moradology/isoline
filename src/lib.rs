@@ -1,22 +1,29 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
-#![warn(unreachable_pub)]
+#![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod contours;
+#[cfg(feature = "geo-types")]
+mod geo;
+mod geom;
 pub mod isobands;
+#[cfg(feature = "mvt")]
 pub mod mvt;
 pub mod polygonize;
+#[cfg(feature = "mvt")]
 mod varint;
 
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_EDGES_PER_VERTEX, DEFAULT_MAX_CONTOUR_VERTICES,
     ExtractLimits, GridError, march_contours, march_contours_with_limits,
 };
+pub use geom::{orient_ring_y_up, shoelace_2x_f64, shoelace_2x_i64, shoelace_2x_i128};
 pub use isobands::{IsobandLevel, march_isobands, march_isobands_with_limits};
+#[cfg(feature = "mvt")]
 pub use mvt::{
     DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue,
-    encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt, orient_ring_y_up, shoelace_2x_f64,
-    shoelace_2x_i64, shoelace_2x_i128,
+    encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt,
 };
 pub use polygonize::{PolygonizedClass, polygonize_grid, polygonize_grid_with_limits};
 

@@ -9,7 +9,7 @@ use super::contours::{
     CellEdge, ContourGrid, EdgeAxis, EdgeBudget, EdgeKey, ExtractLimits, cap_or_unlimited,
     interp_edge, level_segments,
 };
-use super::mvt::shoelace_2x_f64;
+use crate::geom::shoelace_2x_f64;
 
 /// Extracted filled polygon bands for interval `[min_elevation, max_elevation)`.
 #[derive(Debug, Clone, PartialEq)]

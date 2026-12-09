@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::contours::{ContourGrid, EdgeBudget, ExtractLimits, cap_or_unlimited};
 use super::isobands::nest_rings;
-use super::mvt::shoelace_2x_i128;
+use crate::geom::shoelace_2x_i128;
 
 /// Extracted polygon collection for a single discrete raster class value.
 #[derive(Debug, Clone, PartialEq)]

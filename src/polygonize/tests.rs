@@ -1,5 +1,5 @@
 use super::*;
-use crate::mvt::shoelace_2x_f64;
+use crate::geom::shoelace_2x_f64;
 
 #[test]
 fn touching_hole_and_shell_are_individually_simple() {

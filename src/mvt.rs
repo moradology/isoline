@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+pub use crate::geom::{orient_ring_y_up, shoelace_2x_f64, shoelace_2x_i64, shoelace_2x_i128};
 use crate::varint::{encode_varint_u32, encode_varint_u64};
 
 /// Default MVT 2.1 layer coordinate extent (`0..=4096`).
@@ -29,19 +30,28 @@ const WIRE_LEN: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum GeomType {
+    /// `POINT` (`1`).
     Point = 1,
+    /// `LINESTRING` (`2`).
     LineString = 2,
+    /// `POLYGON` (`3`).
     Polygon = 3,
 }
 
 /// Property value encodable into MVT `Layer.values`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MvtValue {
+    /// `string_value` (field 1).
     String(String),
+    /// `double_value` (field 3).
     Double(f64),
+    /// `int_value` (field 4, two's-complement varint).
     Int(i64),
+    /// `uint_value` (field 5).
     Uint(u64),
+    /// `sint_value` (field 6, zigzag varint).
     Sint(i64),
+    /// `bool_value` (field 7).
     Bool(bool),
 }
 
@@ -101,21 +111,31 @@ impl MvtValue {
     }
 }
 
+/// A single encoded MVT 2.1 `Feature`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MvtFeature {
+    /// Optional feature ID (`Feature.id = 1`).
     pub id: Option<u64>,
+    /// Alternating `[key_index, value_index, ...]` into the layer's `keys` / `values` tables.
     pub tags: Vec<u32>,
+    /// Geometry type (`Feature.type = 3`).
     pub geom_type: GeomType,
+    /// Packed MVT command/parameter integer stream (`Feature.geometry = 4`).
     pub geometry: Vec<u32>,
 }
 
 /// Builder for a single MVT 2.1 `Layer` with deduplicated `keys` and `values` tables.
 #[derive(Debug, Clone)]
 pub struct MvtLayer {
+    /// Layer name (`Layer.name = 1`).
     pub name: String,
+    /// Coordinate extent of the tile square (`Layer.extent = 5`, typically `4096`).
     pub extent: u32,
+    /// Interned property keys (`Layer.keys = 3`); prefer [`Self::intern_key`] over editing.
     pub keys: Vec<String>,
+    /// Interned property values (`Layer.values = 4`); prefer [`Self::intern_value`].
     pub values: Vec<MvtValue>,
+    /// Encoded features (`Layer.features = 2`).
     pub features: Vec<MvtFeature>,
     key_index: HashMap<String, u32>,
     value_index: HashMap<ValueKey, u32>,
@@ -320,36 +340,6 @@ pub(crate) const fn command_integer(cmd: u32, count: u32) -> u32 {
     (cmd & 0x7) | (count << 3)
 }
 
-/// Signed `2 * area` in integer coordinates via the shoelace formula:
-/// `> 0` is CW in Y-down screen space (`0..4096`), `< 0` is CCW in Y-down screen space.
-///
-/// Accumulates in `i128` so full-range `i32` coordinates cannot overflow, then saturates to
-/// `i64`; the sign (orientation) is always exact. Use [`shoelace_2x_i128`] for the exact value.
-#[inline]
-pub fn shoelace_2x_i64(ring: &[[i32; 2]]) -> i64 {
-    let area2 = shoelace_2x_i128(ring);
-    i64::try_from(area2).unwrap_or(if area2 < 0 { i64::MIN } else { i64::MAX })
-}
-
-/// Exact signed `2 * area` in integer coordinates via the shoelace formula, accumulated in
-/// `i128` (cannot overflow for any `i32` ring shorter than `2^62` vertices).
-///
-/// `> 0` is CW in Y-down screen space, `< 0` is CCW in Y-down screen space.
-#[inline]
-pub fn shoelace_2x_i128(ring: &[[i32; 2]]) -> i128 {
-    let n = ring.len();
-    if n < 3 {
-        return 0;
-    }
-    let mut sum = 0i128;
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        sum += i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1]);
-    }
-    sum
-}
-
 /// Integer cross product `(b - a) x (c - b)` computed in `i128` (exact for any `i32` inputs).
 #[inline]
 pub(crate) fn turn_cross_i128(a: [i32; 2], b: [i32; 2], c: [i32; 2]) -> i128 {
@@ -381,46 +371,6 @@ fn delta_i32(to: i32, from: i32) -> i32 {
     let d = i64::from(to) - i64::from(from);
     debug_assert!(i32::try_from(d).is_ok(), "MVT delta {d} overflows i32");
     d.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-}
-
-/// Signed `2 * area` in floating-point coordinates via the shoelace formula.
-#[inline]
-pub fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
-    let n = ring.len();
-    if n < 3 {
-        return 0.0;
-    }
-    let [x, y] = ring[0];
-    ring[1..]
-        .windows(2)
-        .map(|edge| {
-            let [a, b] = edge[0];
-            let [c, d] = edge[1];
-            (a - x) * (d - y) - (c - x) * (b - y)
-        })
-        .sum()
-}
-
-/// Orient a closed ring (`first == last` or open) for RFC 7946 GeoJSON (Y-up coordinate space):
-/// `is_exterior == true` -> CCW (`area > 0`), `is_exterior == false` (hole) -> CW (`area < 0`).
-pub fn orient_ring_y_up(ring: &mut [[f64; 2]], is_exterior: bool) {
-    if ring.len() < 4 {
-        return;
-    }
-    let open_len = if ring.first() == ring.last() {
-        ring.len() - 1
-    } else {
-        ring.len()
-    };
-    let area2 = shoelace_2x_f64(&ring[..open_len]);
-    let flip = if is_exterior {
-        area2 < 0.0
-    } else {
-        area2 > 0.0
-    };
-    if flip {
-        ring.reverse();
-    }
 }
 
 /// Liang-Barsky clip of a single segment `p0 -> p1` against `[min_x, min_y, max_x, max_y]`.

@@ -9,6 +9,7 @@
 //!    independent point-in-ring rasterization recovers the exact class and multiplicity 1 at
 //!    every cell center.
 
+#![cfg(feature = "mvt")]
 use isoline::contours::ContourGrid;
 use isoline::mvt::{encode_polygons_mvt, shoelace_2x_i64};
 use isoline::polygonize::polygonize_grid;

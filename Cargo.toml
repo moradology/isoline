@@ -9,5 +9,21 @@ description = "Watertight marching-squares contours, nested isobands, GDAL-style
 readme = "README.md"
 keywords = ["gis", "contour", "isoline", "mvt", "raster"]
 categories = ["science::geo", "algorithms", "wasm"]
+include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[features]
+default = ["mvt"]
+## Mapbox Vector Tile 2.1 encoder (`isoline::mvt`).
+mvt = []
+## `From` conversions into `geo_types::{MultiLineString, MultiPolygon}`.
+geo-types = ["dep:geo-types"]
 
 [dependencies]
+geo-types = { version = "0.7", optional = true, default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
