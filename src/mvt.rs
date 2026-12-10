@@ -915,13 +915,15 @@ fn split_clip_bridge_rings(
         }
     }
 
-    // Build adjacency list and trace closed loops.
-    let mut adj: BTreeMap<[i32; 2], Vec<[i32; 2]>> = BTreeMap::new();
+    // Expand the surviving directed edges (in sorted, hence deterministic, order) and index
+    // them by tail vertex.
+    let mut dir_edges: Vec<([i32; 2], [i32; 2])> = Vec::new();
     for ((u, v), cnt) in edge_counts {
-        let list = adj.entry(u).or_default();
-        for _ in 0..cnt {
-            list.push(v);
-        }
+        dir_edges.extend(std::iter::repeat_n((u, v), cnt));
+    }
+    let mut out_adj: BTreeMap<[i32; 2], Vec<usize>> = BTreeMap::new();
+    for (idx, &(u, _)) in dir_edges.iter().enumerate() {
+        out_adj.entry(u).or_default().push(idx);
     }
 
     let emit_if_valid = |pts: &[[i32; 2]], out: &mut Vec<Vec<[i32; 2]>>| {
@@ -931,44 +933,57 @@ fn split_clip_bridge_rings(
         }
     };
 
+    // Trace closed loops. Every vertex has equal in- and out-degree (the input rings are closed
+    // and cancellation removes whole opposing pairs), so each walk starting at an unused edge
+    // returns to its start. At a vertex with several unused outgoing edges (a pinch or
+    // point-contact) the pairing is well defined: take the rightmost turn relative to the
+    // incoming edge (smallest positive turn in Y-down coordinates, ties broken by edge order),
+    // which yields the tightest simple loops independent of input ring order.
+    let as_f64 = |p: [i32; 2]| [f64::from(p[0]), f64::from(p[1])];
+    let mut visited = vec![false; dir_edges.len()];
     let mut out = Vec::new();
     let mut pos_map: std::collections::HashMap<[i32; 2], usize> = std::collections::HashMap::new();
-    while let Some((&start, _)) = adj.first_key_value() {
+    for start_idx in 0..dir_edges.len() {
+        if visited[start_idx] {
+            continue;
+        }
+        visited[start_idx] = true;
+        let (start, first) = dir_edges[start_idx];
         let mut loop_pts = vec![start];
         pos_map.clear();
         pos_map.insert(start, 0);
-        let mut cur = start;
-        let mut closed = false;
-        while let Some(edges) = adj.get_mut(&cur) {
-            let next = edges.pop();
-            if edges.is_empty() {
-                adj.remove(&cur);
-            }
-            let Some(next) = next else { break };
-            if next == start {
-                closed = true;
+        let mut prev = start;
+        let mut cur = first;
+        loop {
+            if cur == start {
                 break;
             }
-            // Pinch / figure-8 vertex: if `next` is already on the active walk at `pos`,
-            // split off the simple closed lobe `loop_pts[pos..]` in O(1) lookup so two lobes
-            // are emitted as disjoint simple rings rather than one self-touching figure-8!
-            if let Some(&pos) = pos_map.get(&next) {
+            // Pinch / figure-8 vertex: if `cur` is already on the active walk at `pos`,
+            // split off the simple closed lobe `loop_pts[pos..]` so two lobes are emitted as
+            // disjoint simple rings rather than one self-touching figure-8.
+            if let Some(&pos) = pos_map.get(&cur) {
                 let lobe = loop_pts.split_off(pos);
                 for p in &lobe {
                     pos_map.remove(p);
                 }
                 emit_if_valid(&lobe, &mut out);
-                pos_map.insert(next, loop_pts.len());
-                loop_pts.push(next);
-                cur = next;
-                continue;
             }
-            pos_map.insert(next, loop_pts.len());
-            loop_pts.push(next);
-            cur = next;
-        }
-        if !closed {
-            continue;
+            pos_map.insert(cur, loop_pts.len());
+            loop_pts.push(cur);
+            let cands = out_adj.get(&cur).map_or(&[][..], Vec::as_slice);
+            let next = super::take_rightmost_unvisited(
+                as_f64(prev),
+                as_f64(cur),
+                cands,
+                &mut visited,
+                |i| as_f64(dir_edges[i].1),
+            );
+            let Some(next) = next else {
+                debug_assert!(false, "unbalanced clip-bridge edge graph at {cur:?}");
+                return out;
+            };
+            prev = cur;
+            cur = dir_edges[next].1;
         }
         emit_if_valid(&loop_pts, &mut out);
     }

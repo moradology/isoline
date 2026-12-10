@@ -519,3 +519,55 @@ fn non_finite_and_overflowing_vertices_never_leave_the_clip_window() {
         }
     }
 }
+
+fn canonical_rings(commands: &[u32]) -> Vec<Vec<[i32; 2]>> {
+    let mut rings: Vec<Vec<[i32; 2]>> = decode_polygon_rings(commands)
+        .into_iter()
+        .map(|mut r| {
+            let m = (0..r.len()).min_by_key(|&i| r[i]).unwrap();
+            r.rotate_left(m);
+            r
+        })
+        .collect();
+    rings.sort();
+    rings
+}
+
+#[test]
+fn pinch_pairing_is_independent_of_ring_start_and_edge_order() {
+    // Bow-tie of two squares touching at (5, 5): the pinch vertex has two outgoing edges.
+    let base = vec![
+        [2.0, 2.0],
+        [5.0, 2.0],
+        [5.0, 5.0],
+        [8.0, 5.0],
+        [8.0, 8.0],
+        [5.0, 8.0],
+        [5.0, 5.0],
+        [2.0, 5.0],
+    ];
+    let expected = canonical_rings(&encode_polygons_mvt(&[vec![base.clone()]], 10, 0));
+    assert_eq!(expected.len(), 2);
+    for r in &expected {
+        assert_eq!(shoelace_2x_i64(r), 18);
+    }
+    for k in 1..base.len() {
+        let mut ring = base.clone();
+        ring.rotate_left(k);
+        assert_eq!(
+            canonical_rings(&encode_polygons_mvt(&[vec![ring]], 10, 0)),
+            expected,
+            "rotation {k}"
+        );
+    }
+}
+
+#[test]
+fn hole_touching_shell_at_a_vertex_keeps_both_rings() {
+    // Hole vertex (5, 0) lies exactly on the shell edge; no ring may be dropped.
+    let shell = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+    let hole = vec![[5.0, 0.0], [8.0, 5.0], [2.0, 5.0]];
+    let rings = decode_polygon_rings(&encode_polygons_mvt(&[vec![shell, hole]], 10, 0));
+    let total: i64 = rings.iter().map(|r| shoelace_2x_i64(r)).sum();
+    assert_eq!(total, 2 * 100 - 30, "{rings:?}");
+}
