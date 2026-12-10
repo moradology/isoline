@@ -92,11 +92,11 @@ impl Polygon {
     #[inline]
     #[doc(alias = "orient_rfc7946")]
     pub fn orient_ccw(&mut self) {
-        if geom::shoelace_2x_f64(&self.exterior) < 0.0 {
+        if geom::shoelace_sign_f64(&self.exterior) < 0 {
             self.exterior.reverse();
         }
         for hole in &mut self.holes {
-            if geom::shoelace_2x_f64(hole) > 0.0 {
+            if geom::shoelace_sign_f64(hole) > 0 {
                 hole.reverse();
             }
         }
@@ -180,6 +180,34 @@ mod tests {
         let mut again = poly.clone();
         again.orient_ccw();
         assert_eq!(again, poly);
+    }
+
+    #[test]
+    fn polygon_orient_ccw_reverses_underflowing_and_overflowing_rings() {
+        // Open CW triangle whose unscaled cross product underflows to 0.0.
+        let mut poly = Polygon {
+            exterior: vec![[0.0, 0.0], [0.0, 1e-200], [1e-200, 0.0]],
+            holes: vec![vec![[0.0, 0.0], [1e-200, 0.0], [0.0, 1e-200]]],
+        };
+        poly.orient_ccw();
+        assert_eq!(
+            poly.exterior,
+            vec![[1e-200, 0.0], [0.0, 1e-200], [0.0, 0.0]]
+        );
+        assert_eq!(
+            poly.holes[0],
+            vec![[0.0, 1e-200], [1e-200, 0.0], [0.0, 0.0]]
+        );
+        assert_eq!(geom::shoelace_sign_f64(&poly.exterior), 1);
+        assert_eq!(geom::shoelace_sign_f64(&poly.holes[0]), -1);
+
+        // Huge CW triangle spanning [-1e308, 1e308].
+        let mut huge = Polygon {
+            exterior: vec![[-1e308, -1e308], [-1e308, 1e308], [1e308, -1e308]],
+            holes: Vec::new(),
+        };
+        huge.orient_ccw();
+        assert_eq!(geom::shoelace_sign_f64(&huge.exterior), 1);
     }
 
     #[test]

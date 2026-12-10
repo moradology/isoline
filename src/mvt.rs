@@ -284,14 +284,119 @@ pub(crate) struct Feature {
     pub(crate) geometry: Vec<u32>,
 }
 
+/// Single-axis affine map from world coordinate to tile coordinate `[0, ext]`.
+#[derive(Clone, Copy)]
+enum AxisMap {
+    /// Fast path: `span = hi - lo` is finite and `scale = ext / span` is finite and normal.
+    Scale { origin: f64, scale: f64 },
+    /// Fallback when `hi - lo` overflows or `ext / (hi - lo)` overflows/underflows.
+    Ratio {
+        origin: f64,
+        span: f64,
+        ext: f64,
+        halved: bool,
+    },
+}
+
+impl AxisMap {
+    fn new(lo: f64, hi: f64, ext: f64, invert: bool) -> Self {
+        let span = hi - lo;
+        if span.is_finite() {
+            let scale = ext / span;
+            if scale.is_finite() && scale >= f64::MIN_POSITIVE {
+                return Self::Scale {
+                    origin: if invert { hi } else { lo },
+                    scale,
+                };
+            }
+            Self::Ratio {
+                origin: if invert { hi } else { lo },
+                span,
+                ext,
+                halved: false,
+            }
+        } else {
+            // `hi - lo` overflowed to `+inf`; halving both operands keeps the span finite and > 0.
+            let half_lo = 0.5 * lo;
+            let half_hi = 0.5 * hi;
+            Self::Ratio {
+                origin: if invert { half_hi } else { half_lo },
+                span: half_hi - half_lo,
+                ext,
+                halved: true,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn map_x(self, x: f64) -> f64 {
+        match self {
+            Self::Scale { origin, scale } => {
+                let d = x - origin;
+                if d.is_finite() {
+                    d * scale
+                } else {
+                    (0.5 * x - 0.5 * origin) * (2.0 * scale)
+                }
+            }
+            Self::Ratio {
+                origin,
+                span,
+                ext,
+                halved,
+            } => {
+                if halved {
+                    ((0.5 * x - origin) / span) * ext
+                } else {
+                    let d = x - origin;
+                    if d.is_finite() {
+                        (d / span) * ext
+                    } else {
+                        ((0.5 * x - 0.5 * origin) / (0.5 * span)) * ext
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn map_y(self, y: f64) -> f64 {
+        match self {
+            Self::Scale { origin, scale } => {
+                let d = origin - y;
+                if d.is_finite() {
+                    d * scale
+                } else {
+                    (0.5 * origin - 0.5 * y) * (2.0 * scale)
+                }
+            }
+            Self::Ratio {
+                origin,
+                span,
+                ext,
+                halved,
+            } => {
+                if halved {
+                    ((origin - 0.5 * y) / span) * ext
+                } else {
+                    let d = origin - y;
+                    if d.is_finite() {
+                        (d / span) * ext
+                    } else {
+                        ((0.5 * origin - 0.5 * y) / (0.5 * span)) * ext
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Affine transform from north-up world coordinates (`Bbox`) to Y-down MVT tile coordinates
 /// (`[0, extent] x [0, extent]`).
 #[derive(Clone, Copy)]
 struct WorldToTile {
-    min_x: f64,
-    max_y: f64,
-    scale_x: f64,
-    scale_y: f64,
+    x: AxisMap,
+    y: AxisMap,
 }
 
 impl WorldToTile {
@@ -306,25 +411,15 @@ impl WorldToTile {
             return None;
         }
         let ext = f64::from(extent);
-        let scale_x = ext / (bbox.max_x - bbox.min_x);
-        let scale_y = ext / (bbox.max_y - bbox.min_y);
-        if !(scale_x.is_finite() && scale_y.is_finite()) {
-            return None;
-        }
         Some(Self {
-            min_x: bbox.min_x,
-            max_y: bbox.max_y,
-            scale_x,
-            scale_y,
+            x: AxisMap::new(bbox.min_x, bbox.max_x, ext, false),
+            y: AxisMap::new(bbox.min_y, bbox.max_y, ext, true),
         })
     }
 
     #[inline(always)]
     fn map(self, p: [f64; 2]) -> [f64; 2] {
-        [
-            (p[0] - self.min_x) * self.scale_x,
-            (self.max_y - p[1]) * self.scale_y,
-        ]
+        [self.x.map_x(p[0]), self.y.map_y(p[1])]
     }
 }
 

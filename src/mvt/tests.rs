@@ -832,3 +832,40 @@ fn push_in_bbox_matches_manual_world_to_tile_transform_exactly() {
     assert!(!bad.push_polygons_in_bbox(None, &[world_poly], [0.0, 10.0, 10.0, 0.0], []));
     assert!(bad.is_empty());
 }
+
+#[test]
+fn push_in_bbox_handles_extreme_finite_bboxes() {
+    // Overflowing X span: `max_x - min_x = +inf`, so `extent / span` underflows to 0.0.
+    // A line from [-1e308, 0.5] to [0, 0.5] must still project to tile X 0..2048 at Y = 2048.
+    let mut layer = Layer::with_extent("wide_x", 4096, 64).unwrap();
+    let line_x = [[[-1e308, 0.5], [0.0, 0.5]]];
+    assert!(layer.push_lines_in_bbox(Some(1), &line_x, [-1e308, 0.0, 1e308, 1.0], []));
+    let tile = encode_tile(&[layer]).unwrap();
+    let decoded = &decode_mvt_tile(&tile)[0];
+    assert_eq!(
+        decode_lines_i64(&decoded.features[0].geometry),
+        vec![vec![[0, 2048], [2048, 2048]]]
+    );
+
+    // Overflowing Y span (inverted axis): [0.5, 1e308] -> [0.5, 0] spans tile Y 0..2048.
+    let mut layer_y = Layer::with_extent("wide_y", 4096, 64).unwrap();
+    let line_y = [[[0.5, 1e308], [0.5, 0.0]]];
+    assert!(layer_y.push_lines_in_bbox(Some(2), &line_y, [0.0, -1e308, 1.0, 1e308], []));
+    let tile_y = encode_tile(&[layer_y]).unwrap();
+    let decoded_y = &decode_mvt_tile(&tile_y)[0];
+    assert_eq!(
+        decode_lines_i64(&decoded_y.features[0].geometry),
+        vec![vec![[2048, 0], [2048, 2048]]]
+    );
+
+    // Tiny subnormal X span: `extent / span` overflows to `+inf`, so ratio fallback is needed.
+    let mut layer_tiny = Layer::with_extent("tiny_x", 4096, 64).unwrap();
+    let line_tiny = [[[0.0, 0.5], [0.5e-310, 0.5]]];
+    assert!(layer_tiny.push_lines_in_bbox(Some(3), &line_tiny, [0.0, 0.0, 1e-310, 1.0], []));
+    let tile_tiny = encode_tile(&[layer_tiny]).unwrap();
+    let decoded_tiny = &decode_mvt_tile(&tile_tiny)[0];
+    assert_eq!(
+        decode_lines_i64(&decoded_tiny.features[0].geometry),
+        vec![vec![[0, 2048], [2048, 2048]]]
+    );
+}

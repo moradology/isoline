@@ -115,19 +115,23 @@ struct Segment {
 ///
 /// Every marching-squares grid edge is shared by at most two adjacent cells, so storing up to
 /// two segment indices inline eliminates millions of per-edge `Vec` heap allocations.
+///
+/// Uses `usize` indices so segment counts on 64-bit grids cannot collide with `EMPTY` or wrap.
 #[derive(Clone, Copy)]
-struct EdgeSlots([u32; 2]);
+struct EdgeSlots([usize; 2]);
 
 impl EdgeSlots {
-    const EMPTY: u32 = u32::MAX;
+    const EMPTY: usize = usize::MAX;
 
     #[inline]
-    fn new(first: u32) -> Self {
+    fn new(first: usize) -> Self {
+        debug_assert_ne!(first, Self::EMPTY);
         Self([first, Self::EMPTY])
     }
 
     #[inline]
-    fn push(&mut self, seg: u32) {
+    fn push(&mut self, seg: usize) {
+        debug_assert_ne!(seg, Self::EMPTY);
         if self.0[0] == Self::EMPTY {
             self.0[0] = seg;
         } else {
@@ -142,18 +146,18 @@ impl EdgeSlots {
 
     #[inline]
     fn single(self) -> Option<usize> {
-        (self.0[0] != Self::EMPTY && self.0[1] == Self::EMPTY).then_some(self.0[0] as usize)
+        (self.0[0] != Self::EMPTY && self.0[1] == Self::EMPTY).then_some(self.0[0])
     }
 
     #[inline]
     fn next_unvisited(self, visited: &[bool]) -> Option<usize> {
         let a = self.0[0];
-        if a != Self::EMPTY && !visited[a as usize] {
-            return Some(a as usize);
+        if a != Self::EMPTY && !visited[a] {
+            return Some(a);
         }
         let b = self.0[1];
-        if b != Self::EMPTY && !visited[b as usize] {
-            return Some(b as usize);
+        if b != Self::EMPTY && !visited[b] {
+            return Some(b);
         }
         None
     }
@@ -264,8 +268,7 @@ pub(crate) fn march<T: Scalar>(
                 let mut push_pair = |ea: CellEdge, eb: CellEdge| {
                     let (k0, p0) = edge_vertex(ea, c, r, tl, tr, br, bl);
                     let (k1, p1) = edge_vertex(eb, c, r, tl, tr, br, bl);
-                    debug_assert!(segs.len() < EdgeSlots::EMPTY as usize);
-                    let idx = segs.len() as u32;
+                    let idx = segs.len();
                     segs.push(Segment {
                         e0: k0,
                         p0,
