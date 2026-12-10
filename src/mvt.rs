@@ -2,22 +2,29 @@
 //! protobuf dependency.
 //!
 //! Build one [`Layer`] per output layer, push clipped line or polygon features into it, and
-//! serialize with [`encode_tile`]. Feature geometry is in tile space (Y-down, `[0, extent]`),
-//! clipped to the layer's buffer, quantized to integers, sanitized (no zero-length moves,
-//! spikes, or degenerate rings), and oriented as MVT 2.1 requires.
+//! serialize with [`encode_tile`] (or [`encode_tile_into`] to reuse an output buffer).
+//!
+//! Features can be pushed either in tile space (Y-down, `[0, extent]`) via
+//! [`Layer::push_lines`] / [`Layer::push_polygons`], or directly in north-up world
+//! coordinates via [`Layer::push_lines_in_bbox`] / [`Layer::push_polygons_in_bbox`], which
+//! map world coordinates into tile space on the fly with zero intermediate allocations.
+//!
+//! Geometry is clipped to the layer's buffer, quantized to integers, sanitized (no
+//! zero-length moves, spikes, or degenerate rings), and oriented as MVT 2.1 requires.
 //!
 //! ```
 //! use isoline::mvt::{Layer, Value, encode_tile};
 //!
-//! let mut layer = Layer::new("contours");
+//! let mut layer = Layer::new("contours")?;
 //! let written = layer.push_lines(
 //!     Some(1),
-//!     &[vec![[0.0, 0.0], [4096.0, 4096.0]]],
+//!     &[[[0.0, 0.0], [4096.0, 4096.0]]],
 //!     [("elevation", Value::from(120.0))],
 //! );
 //! assert!(written);
-//! let tile: Vec<u8> = encode_tile(&[layer]).unwrap();
+//! let tile: Vec<u8> = encode_tile(&[layer])?;
 //! assert!(!tile.is_empty());
+//! # Ok::<(), isoline::mvt::MvtError>(())
 //! ```
 //
 // Wire schema (MVT 2.1):
@@ -29,12 +36,11 @@
 // - `Value { string_value = 1; float_value = 2; double_value = 3; int_value = 4;
 //   uint_value = 5; sint_value = 6; bool_value = 7 }`
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::Polygon;
 use crate::geom::shoelace_2x_i128;
 use crate::varint::{encode_varint_u32, encode_varint_u64};
+use crate::{Bbox, Polygon};
 
 /// Default layer extent used by [`Layer::new`] (`[0, 4096]` tile units).
 pub const DEFAULT_EXTENT: u32 = 4096;
@@ -43,6 +49,15 @@ pub const DEFAULT_EXTENT: u32 = 4096;
 /// 256 px tile).
 pub const DEFAULT_BUFFER: u32 = 64;
 
+/// Largest magnitude of a quantized MVT coordinate (`2^30 - 1`).
+///
+/// Keeping `extent + buffer <= MAX_COORD` guarantees every coordinate (and the implicit
+/// `(0, 0)` cursor origin) stays within `[-MAX_COORD, MAX_COORD]`, so every `MoveTo` /
+/// `LineTo` delta fits the MVT `i32` zigzag parameter encoding.
+pub const MAX_COORD: u32 = (1 << 30) - 1;
+
+const MVT_COORD_LIMIT: i32 = MAX_COORD as i32;
+
 const CMD_MOVE_TO: u32 = 1;
 const CMD_LINE_TO: u32 = 2;
 const CMD_CLOSE_PATH: u32 = 7;
@@ -50,13 +65,14 @@ const CMD_CLOSE_PATH: u32 = 7;
 const WIRE_VARINT: u32 = 0;
 const WIRE_64BIT: u32 = 1;
 const WIRE_LEN: u32 = 2;
+const WIRE_32BIT: u32 = 5;
 
-/// Error returned by [`Layer::with_extent`] and [`encode_tile`].
+/// Error returned by [`Layer::new`], [`Layer::with_extent`], [`encode_tile`], and
+/// [`encode_tile_into`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MvtError {
-    /// `extent` is zero, or `extent + buffer` exceeds `2^30 - 1` (the largest coordinate
-    /// whose deltas are guaranteed to fit the MVT `i32` parameter encoding).
+    /// `extent` is zero, or `extent + buffer` exceeds [`MAX_COORD`] (`2^30 - 1`).
     InvalidExtent {
         /// Requested extent.
         extent: u32,
@@ -77,7 +93,7 @@ impl std::fmt::Display for MvtError {
         match self {
             Self::InvalidExtent { extent, buffer } => write!(
                 f,
-                "MVT extent {extent} with buffer {buffer} must be nonzero and extent + buffer <= {MVT_COORD_LIMIT}"
+                "MVT extent {extent} with buffer {buffer} must be nonzero and extent + buffer <= {MAX_COORD}"
             ),
             Self::EmptyLayerName => f.write_str("MVT layer name must not be empty"),
             Self::DuplicateLayerName { name } => {
@@ -100,48 +116,91 @@ pub(crate) enum GeomType {
 }
 
 /// Feature property value (`Layer.values`).
+///
+/// For signed integers, [`Value::Int`] uses protobuf two's-complement varint encoding (compact
+/// for non-negative integers, 10 bytes for negatives) while [`Value::Sint`] uses zigzag varint
+/// encoding (compact for small negatives). `Value::from(i64)` and `Value::from(i32)` pick
+/// `Int` for non-negative values and `Sint` for negative values automatically.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
     /// `string_value` (field 1).
     String(String),
-    /// `double_value` (field 3).
+    /// `float_value` (field 2, 32-bit IEEE 754).
+    Float(f32),
+    /// `double_value` (field 3, 64-bit IEEE 754).
     Double(f64),
-    /// `int_value` (field 4, two's-complement varint).
+    /// `int_value` (field 4, two's-complement varint; compact for `>= 0`).
     Int(i64),
-    /// `uint_value` (field 5).
+    /// `uint_value` (field 5, unsigned varint).
     Uint(u64),
-    /// `sint_value` (field 6, zigzag varint).
+    /// `sint_value` (field 6, zigzag varint; compact for small negative values).
     Sint(i64),
     /// `bool_value` (field 7).
     Bool(bool),
 }
 
 impl From<&str> for Value {
+    #[inline]
     fn from(v: &str) -> Self {
         Self::String(v.to_owned())
     }
 }
 
 impl From<String> for Value {
+    #[inline]
     fn from(v: String) -> Self {
         Self::String(v)
     }
 }
 
+impl From<f32> for Value {
+    #[inline]
+    fn from(v: f32) -> Self {
+        Self::Float(v)
+    }
+}
+
 impl From<f64> for Value {
+    #[inline]
     fn from(v: f64) -> Self {
         Self::Double(v)
     }
 }
 
+impl From<i64> for Value {
+    /// Uses [`Value::Int`] for non-negative values and [`Value::Sint`] (zigzag) for negative
+    /// values so small negative integers encode in 1–2 bytes instead of 10.
+    #[inline]
+    fn from(v: i64) -> Self {
+        if v >= 0 { Self::Int(v) } else { Self::Sint(v) }
+    }
+}
+
+impl From<i32> for Value {
+    /// Delegates to `From<i64>` (`Int` for `>= 0`, `Sint` for `< 0`).
+    #[inline]
+    fn from(v: i32) -> Self {
+        Self::from(i64::from(v))
+    }
+}
+
+impl From<u32> for Value {
+    #[inline]
+    fn from(v: u32) -> Self {
+        Self::Uint(u64::from(v))
+    }
+}
+
 impl From<u64> for Value {
+    #[inline]
     fn from(v: u64) -> Self {
         Self::Uint(v)
     }
 }
 
 impl From<bool> for Value {
+    #[inline]
     fn from(v: bool) -> Self {
         Self::Bool(v)
     }
@@ -150,6 +209,7 @@ impl From<bool> for Value {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ValueKey {
     String(String),
+    Float(u32),
     Double(u64),
     Int(i64),
     Uint(u64),
@@ -161,6 +221,10 @@ impl Value {
     fn key(&self) -> ValueKey {
         match self {
             Self::String(s) => ValueKey::String(s.clone()),
+            Self::Float(v) => {
+                let norm = if *v == 0.0 { 0.0 } else { *v };
+                ValueKey::Float(norm.to_bits())
+            }
             Self::Double(v) => {
                 let norm = if *v == 0.0 { 0.0 } else { *v };
                 ValueKey::Double(norm.to_bits())
@@ -178,6 +242,10 @@ impl Value {
                 encode_tag(1, WIRE_LEN, out);
                 encode_varint_u64(s.len() as u64, out);
                 out.extend_from_slice(s.as_bytes());
+            }
+            Self::Float(v) => {
+                encode_tag(2, WIRE_32BIT, out);
+                out.extend_from_slice(&v.to_le_bytes());
             }
             Self::Double(v) => {
                 encode_tag(3, WIRE_64BIT, out);
@@ -216,8 +284,122 @@ pub(crate) struct Feature {
     pub(crate) geometry: Vec<u32>,
 }
 
-/// One MVT 2.1 layer: a name, a fixed extent and clip buffer, interned property tables, and
-/// encoded features.
+/// Affine transform from north-up world coordinates (`Bbox`) to Y-down MVT tile coordinates
+/// (`[0, extent] x [0, extent]`).
+#[derive(Clone, Copy)]
+struct WorldToTile {
+    min_x: f64,
+    max_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+}
+
+impl WorldToTile {
+    fn from_bbox(bbox: Bbox, extent: u32) -> Option<Self> {
+        if !(bbox.min_x.is_finite()
+            && bbox.min_y.is_finite()
+            && bbox.max_x.is_finite()
+            && bbox.max_y.is_finite()
+            && bbox.max_x > bbox.min_x
+            && bbox.max_y > bbox.min_y)
+        {
+            return None;
+        }
+        let ext = f64::from(extent);
+        let scale_x = ext / (bbox.max_x - bbox.min_x);
+        let scale_y = ext / (bbox.max_y - bbox.min_y);
+        if !(scale_x.is_finite() && scale_y.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            min_x: bbox.min_x,
+            max_y: bbox.max_y,
+            scale_x,
+            scale_y,
+        })
+    }
+
+    #[inline(always)]
+    fn map(self, p: [f64; 2]) -> [f64; 2] {
+        [
+            (p[0] - self.min_x) * self.scale_x,
+            (self.max_y - p[1]) * self.scale_y,
+        ]
+    }
+}
+
+/// Deduplicated feature property list that stays on the stack for `<= 4` distinct keys and
+/// spills to a `Vec` + `HashMap` only for larger property sets, preserving O(n) worst-case
+/// dedup while avoiding per-feature heap allocations in the common case.
+enum SmallProps<'p> {
+    Inline {
+        buf: [Option<(&'p str, Value)>; 4],
+        len: usize,
+    },
+    Heap {
+        kept: Vec<(&'p str, Value)>,
+        slots: HashMap<&'p str, usize>,
+    },
+}
+
+impl<'p> SmallProps<'p> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [const { None }; 4],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, k: &'p str, v: Value) {
+        match self {
+            Self::Inline { buf, len } => {
+                for slot in &mut buf[..*len] {
+                    if let Some((existing_k, existing_v)) = slot
+                        && *existing_k == k
+                    {
+                        *existing_v = v;
+                        return;
+                    }
+                }
+                if *len < buf.len() {
+                    buf[*len] = Some((k, v));
+                    *len += 1;
+                    return;
+                }
+                let mut kept = Vec::with_capacity(buf.len() + 4);
+                let mut slots = HashMap::with_capacity(buf.len() + 4);
+                for slot in buf.iter_mut() {
+                    if let Some((ek, ev)) = slot.take() {
+                        slots.insert(ek, kept.len());
+                        kept.push((ek, ev));
+                    }
+                }
+                slots.insert(k, kept.len());
+                kept.push((k, v));
+                *self = Self::Heap { kept, slots };
+            }
+            Self::Heap { kept, slots } => match slots.get(k) {
+                Some(&idx) => kept[idx].1 = v,
+                None => {
+                    slots.insert(k, kept.len());
+                    kept.push((k, v));
+                }
+            },
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap { kept, .. } => kept.len(),
+        }
+    }
+}
+
+/// One MVT 2.1 layer: a non-empty name, a fixed extent and clip buffer, interned property
+/// tables, and encoded features.
 ///
 /// Extent and buffer are fixed at construction because changing them after the first feature
 /// would invalidate already-quantized geometry.
@@ -235,8 +417,12 @@ pub struct Layer {
 
 impl Layer {
     /// Empty layer with extent [`DEFAULT_EXTENT`] and buffer [`DEFAULT_BUFFER`].
-    pub fn new(name: impl Into<String>) -> Self {
-        Self::unchecked(name.into(), DEFAULT_EXTENT, DEFAULT_BUFFER)
+    ///
+    /// # Errors
+    ///
+    /// [`MvtError::EmptyLayerName`] if `name` is empty.
+    pub fn new(name: impl Into<String>) -> Result<Self, MvtError> {
+        Self::with_extent(name, DEFAULT_EXTENT, DEFAULT_BUFFER)
     }
 
     /// Empty layer with a custom `extent` (tile coordinates span `[0, extent]`) and clip
@@ -244,21 +430,22 @@ impl Layer {
     ///
     /// # Errors
     ///
-    /// [`MvtError::InvalidExtent`] if `extent == 0` or `extent + buffer > 2^30 - 1`.
+    /// [`MvtError::EmptyLayerName`] if `name` is empty, or [`MvtError::InvalidExtent`] if
+    /// `extent == 0` or `extent + buffer > MAX_COORD`.
     pub fn with_extent(
         name: impl Into<String>,
         extent: u32,
         buffer: u32,
     ) -> Result<Self, MvtError> {
-        let limit = MVT_COORD_LIMIT as u64;
+        let name = name.into();
+        if name.is_empty() {
+            return Err(MvtError::EmptyLayerName);
+        }
+        let limit = u64::from(MAX_COORD);
         if extent == 0 || u64::from(extent) + u64::from(buffer) > limit {
             return Err(MvtError::InvalidExtent { extent, buffer });
         }
-        Ok(Self::unchecked(name.into(), extent, buffer))
-    }
-
-    fn unchecked(name: String, extent: u32, buffer: u32) -> Self {
-        Self {
+        Ok(Self {
             name,
             extent,
             buffer,
@@ -267,57 +454,81 @@ impl Layer {
             features: Vec::new(),
             key_index: HashMap::new(),
             value_index: HashMap::new(),
-        }
+        })
     }
 
     /// Layer name.
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Tile extent (coordinates span `[0, extent]`).
+    #[inline]
     pub fn extent(&self) -> u32 {
         self.extent
     }
 
     /// Clip buffer around `[0, extent]`, in extent units.
+    #[inline]
     pub fn buffer(&self) -> u32 {
         self.buffer
     }
 
     /// Number of features written so far.
+    #[inline]
     pub fn len(&self) -> usize {
         self.features.len()
     }
 
     /// Whether no feature has been written.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.features.is_empty()
     }
 
-    /// Append a multi-linestring feature.
+    /// Append a multi-linestring feature in tile space (Y-down, `[0, extent]`).
     ///
-    /// `lines` are in tile space (Y-down, `[0, extent]`); they are clipped to the buffer,
-    /// quantized, and sanitized. Non-finite vertices split a line. If a property key repeats,
-    /// the last value wins.
+    /// Lines are clipped to the buffer, quantized, and sanitized. Non-finite vertices split a
+    /// line. If a property key repeats, the last value wins.
     ///
     /// Returns `false` (and writes nothing) if no geometry survives clipping.
-    pub fn push_lines<'p>(
+    pub fn push_lines<'p, L: AsRef<[[f64; 2]]>>(
         &mut self,
         id: Option<u64>,
-        lines: &[Vec<[f64; 2]>],
+        lines: &[L],
         props: impl IntoIterator<Item = (&'p str, Value)>,
     ) -> bool {
-        let geom = encode_lines(lines, self.extent, self.buffer_i32());
+        let geom = encode_lines_with(lines, self.extent, self.buffer_i32(), |p| p);
         self.push_feature(id, GeomType::LineString, geom, props)
     }
 
-    /// Append a multi-polygon feature.
+    /// Append a multi-linestring feature in north-up world coordinates, mapping `bbox` onto
+    /// tile space `[0, extent] x [0, extent]` (Y-down) on the fly with zero intermediate
+    /// coordinate allocations.
     ///
-    /// Rings are in tile space (Y-down, `[0, extent]`) and may be open or closed; they are
-    /// clipped to the buffer, quantized, sanitized, and oriented (clockwise exteriors,
-    /// counter-clockwise holes in Y-down). Non-finite vertices are dropped. If a property
-    /// key repeats, the last value wins.
+    /// Returns `false` (and writes nothing) if `bbox` is non-finite/degenerate or if no
+    /// geometry survives clipping.
+    pub fn push_lines_in_bbox<'p, L: AsRef<[[f64; 2]]>>(
+        &mut self,
+        id: Option<u64>,
+        lines: &[L],
+        bbox: impl Into<Bbox>,
+        props: impl IntoIterator<Item = (&'p str, Value)>,
+    ) -> bool {
+        let Some(xform) = WorldToTile::from_bbox(bbox.into(), self.extent) else {
+            return false;
+        };
+        let geom = encode_lines_with(lines, self.extent, self.buffer_i32(), |p| xform.map(p));
+        self.push_feature(id, GeomType::LineString, geom, props)
+    }
+
+    /// Append a multi-polygon feature in tile space (Y-down, `[0, extent]`).
+    ///
+    /// Rings may be open or closed in any orientation; they are clipped to the buffer,
+    /// quantized, sanitized, and oriented (clockwise exteriors, counter-clockwise holes in
+    /// Y-down). Non-finite vertices are dropped. If a property key repeats, the last value
+    /// wins.
     ///
     /// Returns `false` (and writes nothing) if no geometry survives clipping.
     pub fn push_polygons<'p>(
@@ -326,10 +537,31 @@ impl Layer {
         polygons: &[Polygon],
         props: impl IntoIterator<Item = (&'p str, Value)>,
     ) -> bool {
-        let geom = encode_polygons(polygons, self.extent, self.buffer_i32());
+        let geom = encode_polygons_with(polygons, self.extent, self.buffer_i32(), |p| p);
         self.push_feature(id, GeomType::Polygon, geom, props)
     }
 
+    /// Append a multi-polygon feature in north-up world coordinates, mapping `bbox` onto
+    /// tile space `[0, extent] x [0, extent]` (Y-down) on the fly with zero intermediate
+    /// coordinate allocations.
+    ///
+    /// Returns `false` (and writes nothing) if `bbox` is non-finite/degenerate or if no
+    /// geometry survives clipping.
+    pub fn push_polygons_in_bbox<'p>(
+        &mut self,
+        id: Option<u64>,
+        polygons: &[Polygon],
+        bbox: impl Into<Bbox>,
+        props: impl IntoIterator<Item = (&'p str, Value)>,
+    ) -> bool {
+        let Some(xform) = WorldToTile::from_bbox(bbox.into(), self.extent) else {
+            return false;
+        };
+        let geom = encode_polygons_with(polygons, self.extent, self.buffer_i32(), |p| xform.map(p));
+        self.push_feature(id, GeomType::Polygon, geom, props)
+    }
+
+    #[inline]
     fn buffer_i32(&self) -> i32 {
         // Construction guarantees `buffer <= 2^30 - 1`.
         i32::try_from(self.buffer).unwrap_or(MVT_COORD_LIMIT)
@@ -368,25 +600,32 @@ impl Layer {
             return false;
         }
         // MVT 2.1 §4.4: a key may appear at most once per feature; the last value wins.
-        // Dedup first (ordered vector + key -> slot map), intern only the surviving values.
-        let mut slots: HashMap<&str, usize> = HashMap::new();
-        let mut kept: Vec<(&str, Value)> = Vec::new();
+        // Dedup first (stack-allocated for <= 8 keys), intern only the surviving values.
+        let mut deduped = SmallProps::new();
         for (k, v) in props {
-            match slots.get(k) {
-                Some(&slot) => kept[slot].1 = v,
-                None => {
-                    slots.insert(k, kept.len());
-                    kept.push((k, v));
+            deduped.insert(k, v);
+        }
+        let mut tags = Vec::with_capacity(deduped.len() * 2);
+        match deduped {
+            SmallProps::Inline { mut buf, len } => {
+                for slot in &mut buf[..len] {
+                    if let Some((k, v)) = slot.take() {
+                        let ki = self.intern_key(k);
+                        let vi = self.intern_value(v);
+                        tags.push(ki);
+                        tags.push(vi);
+                    }
+                }
+            }
+            SmallProps::Heap { kept, .. } => {
+                for (k, v) in kept {
+                    let ki = self.intern_key(k);
+                    let vi = self.intern_value(v);
+                    tags.push(ki);
+                    tags.push(vi);
                 }
             }
         }
-        let mut pairs: Vec<[u32; 2]> = Vec::with_capacity(kept.len());
-        for (k, v) in kept {
-            let ki = self.intern_key(k);
-            let vi = self.intern_value(v);
-            pairs.push([ki, vi]);
-        }
-        let tags = pairs.into_iter().flatten().collect();
         self.features.push(Feature {
             id,
             tags,
@@ -396,105 +635,150 @@ impl Layer {
         true
     }
 
-    /// Serialize this `Layer` as raw protobuf message bytes (without outer `Tile.layers` field tag).
-    fn encode_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
+    /// Serialize this `Layer` into `out` (raw protobuf message bytes, without outer
+    /// `Tile.layers` field tag), reusing caller-provided scratch buffers.
+    fn encode_into(
+        &self,
+        out: &mut Vec<u8>,
+        feat_buf: &mut Vec<u8>,
+        packed_buf: &mut Vec<u8>,
+        val_buf: &mut Vec<u8>,
+    ) {
+        out.clear();
         // Layer.version = 15 (required uint32, MVT 2.1 => 2)
-        encode_tag(15, WIRE_VARINT, &mut out);
-        encode_varint_u64(2, &mut out);
+        encode_tag(15, WIRE_VARINT, out);
+        encode_varint_u64(2, out);
 
         // Layer.name = 1 (required string)
-        encode_tag(1, WIRE_LEN, &mut out);
-        encode_varint_u64(self.name.len() as u64, &mut out);
+        encode_tag(1, WIRE_LEN, out);
+        encode_varint_u64(self.name.len() as u64, out);
         out.extend_from_slice(self.name.as_bytes());
 
         // Layer.features = 2 (repeated Feature)
-        let mut feat_buf = Vec::with_capacity(128);
-        let mut packed_buf = Vec::with_capacity(128);
         for feat in &self.features {
             feat_buf.clear();
             if let Some(fid) = feat.id {
-                encode_tag(1, WIRE_VARINT, &mut feat_buf);
-                encode_varint_u64(fid, &mut feat_buf);
+                encode_tag(1, WIRE_VARINT, feat_buf);
+                encode_varint_u64(fid, feat_buf);
             }
             if !feat.tags.is_empty() {
                 packed_buf.clear();
                 for &t in &feat.tags {
-                    encode_varint_u32(t, &mut packed_buf);
+                    encode_varint_u32(t, packed_buf);
                 }
-                encode_tag(2, WIRE_LEN, &mut feat_buf);
-                encode_varint_u64(packed_buf.len() as u64, &mut feat_buf);
-                feat_buf.extend_from_slice(&packed_buf);
+                encode_tag(2, WIRE_LEN, feat_buf);
+                encode_varint_u64(packed_buf.len() as u64, feat_buf);
+                feat_buf.extend_from_slice(packed_buf);
             }
-            encode_tag(3, WIRE_VARINT, &mut feat_buf);
-            encode_varint_u64(feat.geom_type as u64, &mut feat_buf);
+            encode_tag(3, WIRE_VARINT, feat_buf);
+            encode_varint_u64(feat.geom_type as u64, feat_buf);
 
             if !feat.geometry.is_empty() {
                 packed_buf.clear();
                 for &g in &feat.geometry {
-                    encode_varint_u32(g, &mut packed_buf);
+                    encode_varint_u32(g, packed_buf);
                 }
-                encode_tag(4, WIRE_LEN, &mut feat_buf);
-                encode_varint_u64(packed_buf.len() as u64, &mut feat_buf);
-                feat_buf.extend_from_slice(&packed_buf);
+                encode_tag(4, WIRE_LEN, feat_buf);
+                encode_varint_u64(packed_buf.len() as u64, feat_buf);
+                feat_buf.extend_from_slice(packed_buf);
             }
 
-            encode_tag(2, WIRE_LEN, &mut out);
-            encode_varint_u64(feat_buf.len() as u64, &mut out);
-            out.extend_from_slice(&feat_buf);
+            encode_tag(2, WIRE_LEN, out);
+            encode_varint_u64(feat_buf.len() as u64, out);
+            out.extend_from_slice(feat_buf);
         }
 
         // Layer.keys = 3 (repeated string)
         for key in &self.keys {
-            encode_tag(3, WIRE_LEN, &mut out);
-            encode_varint_u64(key.len() as u64, &mut out);
+            encode_tag(3, WIRE_LEN, out);
+            encode_varint_u64(key.len() as u64, out);
             out.extend_from_slice(key.as_bytes());
         }
 
         // Layer.values = 4 (repeated Value)
-        let mut val_buf = Vec::with_capacity(32);
         for val in &self.values {
             val_buf.clear();
-            val.encode(&mut val_buf);
-            encode_tag(4, WIRE_LEN, &mut out);
-            encode_varint_u64(val_buf.len() as u64, &mut out);
-            out.extend_from_slice(&val_buf);
+            val.encode(val_buf);
+            encode_tag(4, WIRE_LEN, out);
+            encode_varint_u64(val_buf.len() as u64, out);
+            out.extend_from_slice(val_buf);
         }
 
         // Layer.extent = 5 (optional uint32)
-        encode_tag(5, WIRE_VARINT, &mut out);
-        encode_varint_u64(u64::from(self.extent), &mut out);
-
-        out
+        encode_tag(5, WIRE_VARINT, out);
+        encode_varint_u64(u64::from(self.extent), out);
     }
 }
 
+/// Encode `layers` into a complete MVT 2.1 `Tile` protobuf payload, appending to `out`.
+///
+/// Reuses internal encoding scratch buffers across all layers. If validation fails, `out` is
+/// left untouched.
+///
+/// # Errors
+///
+/// [`MvtError::EmptyLayerName`] or [`MvtError::DuplicateLayerName`]; MVT 2.1 requires every
+/// layer in a tile to have a unique, non-empty name.
+pub fn encode_tile_into(layers: &[Layer], out: &mut Vec<u8>) -> Result<(), MvtError> {
+    if layers.len() <= 8 {
+        for (i, layer) in layers.iter().enumerate() {
+            if layer.name.is_empty() {
+                return Err(MvtError::EmptyLayerName);
+            }
+            if layers[..i].iter().any(|prev| prev.name == layer.name) {
+                return Err(MvtError::DuplicateLayerName {
+                    name: layer.name.clone(),
+                });
+            }
+        }
+    } else {
+        let mut names = HashSet::with_capacity(layers.len());
+        for layer in layers {
+            if layer.name.is_empty() {
+                return Err(MvtError::EmptyLayerName);
+            }
+            if !names.insert(layer.name.as_str()) {
+                return Err(MvtError::DuplicateLayerName {
+                    name: layer.name.clone(),
+                });
+            }
+        }
+    }
+
+    if layers.is_empty() {
+        return Ok(());
+    }
+
+    let mut layer_buf = Vec::with_capacity(256);
+    let mut feat_buf = Vec::with_capacity(128);
+    let mut packed_buf = Vec::with_capacity(128);
+    let mut val_buf = Vec::with_capacity(32);
+
+    for layer in layers {
+        layer.encode_into(&mut layer_buf, &mut feat_buf, &mut packed_buf, &mut val_buf);
+        // Tile.layers = 3 (repeated Layer)
+        encode_tag(3, WIRE_LEN, out);
+        encode_varint_u64(layer_buf.len() as u64, out);
+        out.extend_from_slice(&layer_buf);
+    }
+    Ok(())
+}
+
 /// Encode `layers` into a complete MVT 2.1 `Tile` protobuf payload.
+///
+/// Use [`encode_tile_into`] to write into an existing reusable buffer.
 ///
 /// # Errors
 ///
 /// [`MvtError::EmptyLayerName`] or [`MvtError::DuplicateLayerName`]; MVT 2.1 requires every
 /// layer in a tile to have a unique, non-empty name.
 pub fn encode_tile(layers: &[Layer]) -> Result<Vec<u8>, MvtError> {
-    let mut names = HashSet::with_capacity(layers.len());
-    for layer in layers {
-        if layer.name.is_empty() {
-            return Err(MvtError::EmptyLayerName);
-        }
-        if !names.insert(layer.name.as_str()) {
-            return Err(MvtError::DuplicateLayerName {
-                name: layer.name.clone(),
-            });
-        }
-    }
-    let mut out = Vec::with_capacity(512);
-    for layer in layers {
-        let layer_bytes = layer.encode_bytes();
-        // Tile.layers = 3 (repeated Layer)
-        encode_tag(3, WIRE_LEN, &mut out);
-        encode_varint_u64(layer_bytes.len() as u64, &mut out);
-        out.extend_from_slice(&layer_bytes);
-    }
+    let mut out = if layers.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(512)
+    };
+    encode_tile_into(layers, &mut out)?;
     Ok(out)
 }
 
@@ -527,11 +811,6 @@ pub(crate) fn turn_cross_i128(a: [i32; 2], b: [i32; 2], c: [i32; 2]) -> i128 {
     let dy2 = i128::from(c[1]) - i128::from(b[1]);
     dx1 * dy2 - dy1 * dx2
 }
-
-/// Largest magnitude of a quantized MVT coordinate. Keeping every coordinate (and the implicit
-/// `(0, 0)` cursor origin) inside `[-MVT_COORD_LIMIT, MVT_COORD_LIMIT]` guarantees every
-/// `MoveTo` / `LineTo` delta fits the `i32` zigzag parameter encoding.
-pub(crate) const MVT_COORD_LIMIT: i32 = (1 << 30) - 1;
 
 /// Clip window `[min_b, max_b]` (applied to both axes) for `extent` / `buffer`, clamped to
 /// `±MVT_COORD_LIMIT` so no delta between two in-window points can overflow `i32`.
@@ -615,49 +894,6 @@ fn clip_segment_rect(
     ))
 }
 
-/// Clip a polyline against `[min_x, min_y, max_x, max_y]`, splitting at exits into contiguous pieces.
-pub(crate) fn clip_polyline_rect(
-    pts: &[[f64; 2]],
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-) -> Vec<Vec<[f64; 2]>> {
-    if pts.len() < 2 {
-        return Vec::new();
-    }
-    let mut chains: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut cur: Vec<[f64; 2]> = Vec::new();
-    for seg in pts.windows(2) {
-        if let Some((a, b)) = clip_segment_rect(seg[0], seg[1], min_x, min_y, max_x, max_y) {
-            if let Some(&last) = cur.last() {
-                if (last[0] - a[0]).abs() <= 1e-9 && (last[1] - a[1]).abs() <= 1e-9 {
-                    cur.push(b);
-                } else {
-                    if cur.len() >= 2 {
-                        chains.push(std::mem::take(&mut cur));
-                    } else {
-                        cur.clear();
-                    }
-                    cur.push(a);
-                    cur.push(b);
-                }
-            } else {
-                cur.push(a);
-                cur.push(b);
-            }
-        } else if cur.len() >= 2 {
-            chains.push(std::mem::take(&mut cur));
-        } else {
-            cur.clear();
-        }
-    }
-    if cur.len() >= 2 {
-        chains.push(cur);
-    }
-    chains
-}
-
 #[derive(Clone, Copy)]
 enum ClipEdge {
     Left(f64),
@@ -702,40 +938,57 @@ impl ClipEdge {
     }
 }
 
-/// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`.
-/// Accepts open or closed rings; returns an open ring, or empty if clipped away.
-fn sutherland_hodgman_clip_ring(
+/// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`, mapping
+/// coordinates on the fly and ping-ponging two caller-owned scratch buffers (`input`, `output`).
+///
+/// Accepts open or closed rings and skips non-finite vertices. On return, `input` holds the
+/// clipped open ring (empty if clipped away).
+#[allow(clippy::too_many_arguments)]
+fn sutherland_hodgman_clip_ring_into(
     ring: &[[f64; 2]],
+    map: impl Fn([f64; 2]) -> [f64; 2],
     min_x: f64,
     min_y: f64,
     max_x: f64,
     max_y: f64,
-) -> Vec<[f64; 2]> {
-    let open_len = if ring.len() >= 2 && ring.first() == ring.last() {
-        ring.len() - 1
-    } else {
-        ring.len()
-    };
-    if open_len < 3 {
-        return Vec::new();
+    input: &mut Vec<[f64; 2]>,
+    output: &mut Vec<[f64; 2]>,
+) {
+    input.clear();
+    for &p in ring {
+        if is_finite_point(p) {
+            let mapped = map(p);
+            if is_finite_point(mapped) {
+                input.push(mapped);
+            }
+        }
     }
-    let mut output: Vec<[f64; 2]> = ring[..open_len].to_vec();
+    if input.len() >= 2 && input.first() == input.last() {
+        input.pop();
+    }
+    if input.len() < 3 {
+        input.clear();
+        return;
+    }
+
     for edge in [
         ClipEdge::Left(min_x),
         ClipEdge::Right(max_x),
         ClipEdge::Top(min_y),
         ClipEdge::Bottom(max_y),
     ] {
-        if output.len() < 3 {
-            return Vec::new();
+        if input.len() < 3 {
+            input.clear();
+            return;
         }
-        let input = std::mem::take(&mut output);
+        output.clear();
         let Some(&last) = input.last() else {
-            return Vec::new();
+            input.clear();
+            return;
         };
         let mut prev = last;
         let mut prev_in = edge.inside(prev);
-        for &curr in &input {
+        for &curr in input.iter() {
             let curr_in = edge.inside(curr);
             if curr_in {
                 if !prev_in {
@@ -748,159 +1001,210 @@ fn sutherland_hodgman_clip_ring(
             prev = curr;
             prev_in = curr_in;
         }
+        std::mem::swap(input, output);
     }
-    output
-}
-
-/// Sanitize a quantized integer polyline:
-/// deduplicate consecutive points and iteratively remove 180-degree backtracking spikes (`p[i-1] == p[i+1]`).
-pub(crate) fn sanitize_int_line(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
-    let mut pts: Vec<[i32; 2]> = Vec::with_capacity(raw.len());
-    for &p in raw {
-        while pts.len() >= 2 && pts[pts.len() - 2] == p {
-            pts.pop();
-        }
-        if pts.last().copied() != Some(p) {
-            pts.push(p);
-        }
-    }
-    if pts.len() < 2 {
-        pts.clear();
-    }
-    pts
 }
 
 /// Sanitize a quantized integer polygon ring (open loop, without closing duplicate):
 /// deduplicate consecutive/wrap-around identical points, iteratively remove 180-degree spikes and
 /// collinear midpoints, and return empty if degenerate (`len < 3` or zero shoelace area).
 pub(crate) fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
-    let mut pts = raw.to_vec();
+    let mut a = raw.to_vec();
+    let mut b: Vec<[i32; 2]> = Vec::with_capacity(a.len());
     loop {
         let mut changed = false;
         // 1. Deduplicate consecutive identical points (and wrap-around last == first).
-        let mut dedup: Vec<[i32; 2]> = Vec::with_capacity(pts.len());
-        for p in pts {
-            if dedup.last().copied() != Some(p) {
-                dedup.push(p);
+        b.clear();
+        for &p in &a {
+            if b.last().copied() != Some(p) {
+                b.push(p);
             } else {
                 changed = true;
             }
         }
-        while dedup.len() > 1 && dedup.first() == dedup.last() {
-            dedup.pop();
+        while b.len() > 1 && b.first() == b.last() {
+            b.pop();
             changed = true;
         }
-        if dedup.len() < 3 {
+        if b.len() < 3 {
             return Vec::new();
         }
 
         // 2. Remove collinear midpoints and 180-degree backtracking spikes (`cross == 0`).
-        let n = dedup.len();
-        let mut filtered: Vec<[i32; 2]> = Vec::with_capacity(n);
+        let n = b.len();
+        a.clear();
         for i in 0..n {
-            let prev = dedup[(i + n - 1) % n];
-            let curr = dedup[i];
-            let next = dedup[(i + 1) % n];
+            let prev = b[(i + n - 1) % n];
+            let curr = b[i];
+            let next = b[(i + 1) % n];
             if turn_cross_i128(prev, curr, next) == 0 {
                 changed = true;
                 continue;
             }
-            filtered.push(curr);
+            a.push(curr);
         }
-        pts = filtered;
-        if pts.len() < 3 {
+        if a.len() < 3 {
             return Vec::new();
         }
         if !changed {
             break;
         }
     }
-    if shoelace_2x_i128(&pts) == 0 {
+    if shoelace_2x_i128(&a) == 0 {
         return Vec::new();
     }
-    pts
+    a
 }
 
-/// Quantize, clip to `[-buffer, extent + buffer]`, sanitize, and encode MVT `LineString` commands.
-///
-/// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
-/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values. Non-finite
-/// vertices split the line.
-pub(crate) fn encode_lines(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Vec<u32> {
+/// Quantize, clip to `[-buffer, extent + buffer]`, sanitize, and encode MVT `LineString`
+/// commands, applying `map` on the fly with reusable per-feature buffers.
+fn encode_lines_with<L: AsRef<[[f64; 2]]>>(
+    lines: &[L],
+    extent: u32,
+    buffer: i32,
+    map: impl Fn([f64; 2]) -> [f64; 2],
+) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
+    let mut cur: Vec<[f64; 2]> = Vec::new();
+    let mut clean: Vec<[i32; 2]> = Vec::new();
 
-    // Non-finite vertices split a line into separately clipped runs.
-    let runs = lines
-        .iter()
-        .flat_map(|line| line.split(|p| !is_finite_point(*p)));
-    for run in runs {
-        for piece in clip_polyline_rect(run, min_b, min_b, max_b, max_b) {
-            let quantized: Vec<[i32; 2]> = piece
-                .into_iter()
-                .filter_map(|p| quantize(p, min_b, max_b))
-                .collect();
-            let clean = sanitize_int_line(&quantized);
-            if clean.len() < 2 {
+    let mut flush_chain = |cur: &mut Vec<[f64; 2]>, clean: &mut Vec<[i32; 2]>| {
+        if cur.len() < 2 {
+            cur.clear();
+            return;
+        }
+        clean.clear();
+        for &p in cur.iter() {
+            let Some(q) = quantize(p, min_b, max_b) else {
                 continue;
+            };
+            while clean.len() >= 2 && clean[clean.len() - 2] == q {
+                clean.pop();
             }
-            // MoveTo(1)
-            cmds.push(command_integer(CMD_MOVE_TO, 1));
-            cmds.push(zigzag_i32(delta_i32(clean[0][0], cx)));
-            cmds.push(zigzag_i32(delta_i32(clean[0][1], cy)));
-            cx = clean[0][0];
-            cy = clean[0][1];
-
-            // LineTo(len - 1)
-            cmds.push(command_integer(CMD_LINE_TO, (clean.len() - 1) as u32));
-            for &[px, py] in &clean[1..] {
-                let dx = delta_i32(px, cx);
-                let dy = delta_i32(py, cy);
-                debug_assert!(dx != 0 || dy != 0, "MVT LineTo(0, 0) forbidden");
-                cmds.push(zigzag_i32(dx));
-                cmds.push(zigzag_i32(dy));
-                cx = px;
-                cy = py;
+            if clean.last().copied() != Some(q) {
+                clean.push(q);
             }
         }
+        cur.clear();
+        if clean.len() < 2 {
+            return;
+        }
+        // MoveTo(1)
+        cmds.push(command_integer(CMD_MOVE_TO, 1));
+        cmds.push(zigzag_i32(delta_i32(clean[0][0], cx)));
+        cmds.push(zigzag_i32(delta_i32(clean[0][1], cy)));
+        cx = clean[0][0];
+        cy = clean[0][1];
+
+        // LineTo(len - 1)
+        cmds.push(command_integer(CMD_LINE_TO, (clean.len() - 1) as u32));
+        for &[px, py] in &clean[1..] {
+            let dx = delta_i32(px, cx);
+            let dy = delta_i32(py, cy);
+            debug_assert!(dx != 0 || dy != 0, "MVT LineTo(0, 0) forbidden");
+            cmds.push(zigzag_i32(dx));
+            cmds.push(zigzag_i32(dy));
+            cx = px;
+            cy = py;
+        }
+    };
+
+    for line in lines {
+        let pts = line.as_ref();
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut prev: Option<[f64; 2]> = None;
+        for &raw in pts {
+            if !is_finite_point(raw) {
+                flush_chain(&mut cur, &mut clean);
+                prev = None;
+                continue;
+            }
+            let mapped = map(raw);
+            if !is_finite_point(mapped) {
+                flush_chain(&mut cur, &mut clean);
+                prev = None;
+                continue;
+            }
+            if let Some(p0) = prev {
+                if let Some((a, b)) = clip_segment_rect(p0, mapped, min_b, min_b, max_b, max_b) {
+                    if let Some(&last) = cur.last() {
+                        if (last[0] - a[0]).abs() <= 1e-9 && (last[1] - a[1]).abs() <= 1e-9 {
+                            cur.push(b);
+                        } else {
+                            flush_chain(&mut cur, &mut clean);
+                            cur.push(a);
+                            cur.push(b);
+                        }
+                    } else {
+                        cur.push(a);
+                        cur.push(b);
+                    }
+                } else {
+                    flush_chain(&mut cur, &mut clean);
+                }
+            }
+            prev = Some(mapped);
+        }
+        flush_chain(&mut cur, &mut clean);
     }
+
     cmds
 }
 
-/// Quantize, Sutherland-Hodgman clip to `[-buffer, extent + buffer]`, sanitize, orient
-/// (MVT 2.1 §4.3.4.4 Y-down: CW exterior `area > 0`, CCW hole `area < 0`), and encode `Polygon` commands.
-///
-/// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
-/// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values. Non-finite
-/// vertices are dropped.
+#[cfg(test)]
+pub(crate) fn encode_lines(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Vec<u32> {
+    encode_lines_with(lines, extent, buffer, |p| p)
+}
+
+#[cfg(test)]
 pub(crate) fn encode_polygons(polygons: &[Polygon], extent: u32, buffer: i32) -> Vec<u32> {
+    encode_polygons_with(polygons, extent, buffer, |p| p)
+}
+
+/// Quantize, Sutherland-Hodgman clip to `[-buffer, extent + buffer]`, sanitize, orient
+/// (MVT 2.1 §4.3.4.4 Y-down: CW exterior `area > 0`, CCW hole `area < 0`), and encode
+/// `Polygon` commands, applying `map` on the fly with reusable per-feature scratch buffers.
+fn encode_polygons_with(
+    polygons: &[Polygon],
+    extent: u32,
+    buffer: i32,
+    map: impl Fn([f64; 2]) -> [f64; 2],
+) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
+    let mut clip_a: Vec<[f64; 2]> = Vec::new();
+    let mut clip_b: Vec<[f64; 2]> = Vec::new();
+    let mut seen_scratch: HashSet<[i32; 2]> = HashSet::new();
 
     for poly in polygons {
         let mut rings = Vec::with_capacity(1 + poly.holes.len());
         let all_rings = std::iter::once(&poly.exterior).chain(&poly.holes);
         for (i, raw) in all_rings.enumerate() {
-            let finite: Cow<'_, [[f64; 2]]> = if raw.iter().all(|&p| is_finite_point(p)) {
-                Cow::Borrowed(raw)
-            } else {
-                Cow::Owned(
-                    raw.iter()
-                        .copied()
-                        .filter(|&p| is_finite_point(p))
-                        .collect(),
-                )
-            };
-            let clipped = sutherland_hodgman_clip_ring(&finite, min_b, min_b, max_b, max_b);
-            let mut ring: Vec<_> = clipped
-                .into_iter()
-                .filter_map(|p| quantize(p, min_b, max_b))
-                .collect();
-            ring.dedup();
+            sutherland_hodgman_clip_ring_into(
+                raw,
+                &map,
+                min_b,
+                min_b,
+                max_b,
+                max_b,
+                &mut clip_a,
+                &mut clip_b,
+            );
+            let mut ring: Vec<[i32; 2]> = Vec::with_capacity(clip_a.len());
+            for &p in &clip_a {
+                if let Some(q) = quantize(p, min_b, max_b)
+                    && ring.last().copied() != Some(q)
+                {
+                    ring.push(q);
+                }
+            }
             if ring.first() == ring.last() {
                 ring.pop();
             }
@@ -916,8 +1220,11 @@ pub(crate) fn encode_polygons(polygons: &[Polygon], extent: u32, buffer: i32) ->
             }
             rings.push(ring);
         }
+        if rings.is_empty() {
+            continue;
+        }
         let (ext_components, sanitized_holes): (Vec<_>, Vec<_>) =
-            split_clip_bridge_rings(rings, min_b as i32, max_b as i32)
+            split_clip_bridge_rings(rings, min_b as i32, max_b as i32, &mut seen_scratch)
                 .into_iter()
                 .partition(|ring| shoelace_2x_i128(ring) > 0);
 
@@ -954,6 +1261,29 @@ pub(crate) fn encode_polygons(polygons: &[Polygon], extent: u32, buffer: i32) ->
     cmds
 }
 
+/// Check whether any vertex appears more than once across `rings` without allocating when the
+/// total vertex count is small.
+fn has_duplicate_vertex(rings: &[Vec<[i32; 2]>], seen: &mut HashSet<[i32; 2]>) -> bool {
+    let total: usize = rings.iter().map(Vec::len).sum();
+    if total <= 16 {
+        let mut flat = [[0i32; 2]; 16];
+        for (n, &p) in rings.iter().flatten().enumerate() {
+            if flat[..n].contains(&p) {
+                return true;
+            }
+            flat[n] = p;
+        }
+        return false;
+    }
+    seen.clear();
+    for &p in rings.iter().flatten() {
+        if !seen.insert(p) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reconstruct a clipped shell and its holes together, cancelling shared edges along the
 /// clip box boundaries `[min_i, max_i] x [min_i, max_i]` into disjoint simple components.
 ///
@@ -966,31 +1296,48 @@ fn split_clip_bridge_rings(
     rings: Vec<Vec<[i32; 2]>>,
     min_i: i32,
     max_i: i32,
+    seen: &mut HashSet<[i32; 2]>,
 ) -> Vec<Vec<[i32; 2]>> {
     use std::collections::{BTreeMap, BTreeSet};
 
-    // Collect all ring vertices on each of the 4 clip boundaries for subdivision AND fast-path
-    // detection of either opposing boundary edges (U-bridge) or an interior point-contact pinch
-    // (e.g. vertex `(4,0)` landing strictly inside boundary edge `(1,0)->(7,0)`).
+    // Fast path: check whether any vertex touches the clip boundary before allocating any
+    // BTreeSets. Polygons strictly inside `(min_i, max_i)` with no repeated vertices skip
+    // boundary subdivision completely.
+    let any_on_boundary = rings
+        .iter()
+        .flatten()
+        .any(|&[x, y]| x == min_i || x == max_i || y == min_i || y == max_i);
+    let mut needs_split = has_duplicate_vertex(&rings, seen);
+
+    if !any_on_boundary && !needs_split {
+        return rings
+            .iter()
+            .map(|ring| sanitize_int_ring(ring))
+            .filter(|ring| !ring.is_empty())
+            .collect();
+    }
+
+    // Collect all ring vertices on each of the 4 clip boundaries for subdivision AND
+    // detection of either opposing boundary edges (U-bridge) or an interior point-contact
+    // pinch (e.g. vertex `(4,0)` landing strictly inside boundary edge `(1,0)->(7,0)`).
     let mut on_y_min = BTreeSet::new();
     let mut on_y_max = BTreeSet::new();
     let mut on_x_min = BTreeSet::new();
     let mut on_x_max = BTreeSet::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut needs_split = false;
-    for &[x, y] in rings.iter().flatten() {
-        needs_split |= !seen.insert([x, y]);
-        if y == min_i {
-            on_y_min.insert(x);
-        }
-        if y == max_i {
-            on_y_max.insert(x);
-        }
-        if x == min_i {
-            on_x_min.insert(y);
-        }
-        if x == max_i {
-            on_x_max.insert(y);
+    if any_on_boundary {
+        for &[x, y] in rings.iter().flatten() {
+            if y == min_i {
+                on_y_min.insert(x);
+            }
+            if y == max_i {
+                on_y_max.insert(x);
+            }
+            if x == min_i {
+                on_x_min.insert(y);
+            }
+            if x == max_i {
+                on_x_max.insert(y);
+            }
         }
     }
 
@@ -1008,14 +1355,15 @@ fn split_clip_bridge_rings(
             .next()
             .is_some()
     };
-    if !needs_split
-        && !edges().any(|([x, y], [u, v])| {
+    if !needs_split && any_on_boundary {
+        needs_split = edges().any(|([x, y], [u, v])| {
             (y == v && y == min_i && interior(&on_y_min, x, u))
                 || (y == v && y == max_i && interior(&on_y_max, x, u))
                 || (x == u && x == min_i && interior(&on_x_min, y, v))
                 || (x == u && x == max_i && interior(&on_x_max, y, v))
-        })
-    {
+        });
+    }
+    if !needs_split {
         return rings
             .iter()
             .map(|ring| sanitize_int_ring(ring))
@@ -1120,7 +1468,7 @@ fn split_clip_bridge_rings(
     let as_f64 = |p: [i32; 2]| [f64::from(p[0]), f64::from(p[1])];
     let mut visited = vec![false; dir_edges.len()];
     let mut out = Vec::new();
-    let mut pos_map: std::collections::HashMap<[i32; 2], usize> = std::collections::HashMap::new();
+    let mut pos_map: HashMap<[i32; 2], usize> = HashMap::new();
     for start_idx in 0..dir_edges.len() {
         if visited[start_idx] {
             continue;

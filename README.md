@@ -53,14 +53,13 @@ assert_eq!(classes.iter().map(|c| c.class).collect::<Vec<_>>(), [0, 10]);
 # {
 use isoline::mvt::{Layer, Value, encode_tile};
 
-// The vertex grid spans the bbox [0, 4096]^2, so flip Y into tile space (Y-down).
-let tile_lines: Vec<Vec<[f64; 2]>> = contours[0]
-    .lines
-    .iter()
-    .map(|line| line.iter().map(|&[x, y]| [x, extent - y]).collect())
-    .collect();
-let mut layer = Layer::new("contours");
-let written = layer.push_lines(None, &tile_lines, [("elevation", Value::from(contours[0].level))]);
+let mut layer = Layer::new("contours")?;
+let written = layer.push_lines_in_bbox(
+    None,
+    &contours[0].lines,
+    grid.bbox(),
+    [("elevation", Value::from(contours[0].level))],
+);
 assert!(written);
 let tile: Vec<u8> = encode_tile(&[layer])?;
 assert!(!tile.is_empty());

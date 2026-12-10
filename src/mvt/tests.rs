@@ -149,6 +149,10 @@ fn decode_value(bytes: &[u8]) -> Value {
             let l = decode_varint(bytes, &mut pos) as usize;
             Value::String(String::from_utf8(bytes[pos..pos + l].to_vec()).unwrap())
         }
+        (2, 5) => {
+            let raw: [u8; 4] = bytes[pos..pos + 4].try_into().unwrap();
+            Value::Float(f32::from_le_bytes(raw))
+        }
         (3, 1) => {
             let raw: [u8; 8] = bytes[pos..pos + 8].try_into().unwrap();
             Value::Double(f64::from_le_bytes(raw))
@@ -248,7 +252,7 @@ fn wire_schema_varints_zigzag_and_deduplication_match_mvt_2_1() {
     assert_eq!(command_integer(CMD_LINE_TO, 3), 26);
     assert_eq!(command_integer(CMD_CLOSE_PATH, 1), 15);
 
-    let mut layer = Layer::new("contours");
+    let mut layer = Layer::new("contours").unwrap();
     layer.push_lines(
         Some(1),
         &[vec![[0.0, 100.0], [1000.0, 100.0], [2000.0, 200.0]]],
@@ -278,7 +282,7 @@ fn wire_schema_varints_zigzag_and_deduplication_match_mvt_2_1() {
 
 #[test]
 fn line_sanitizer_never_emits_zero_delta_lineto_and_drops_spikes() {
-    let mut layer = Layer::new("contours");
+    let mut layer = Layer::new("contours").unwrap();
     // Sub-unit steps collapse to identical integer points, plus a 180-deg spike.
     let written = layer.push_lines(
         Some(7),
@@ -351,7 +355,7 @@ fn polygon_clipper_enforces_buffer_bounds_cw_exterior_ccw_hole_and_cursor_persis
         [500.0, 500.0],
     ];
 
-    let mut layer = Layer::new("isobands");
+    let mut layer = Layer::new("isobands").unwrap();
     layer.push_polygons(
         Some(1),
         &[Polygon {
@@ -564,13 +568,18 @@ fn hole_touching_shell_at_a_vertex_keeps_both_rings() {
 
 #[test]
 fn layer_extent_and_buffer_are_validated_at_construction() {
-    let layer = Layer::new("a");
+    let layer = Layer::new("a").unwrap();
     assert_eq!(
         (layer.name(), layer.extent(), layer.buffer()),
         ("a", DEFAULT_EXTENT, DEFAULT_BUFFER)
     );
+    assert_eq!(Layer::new(""), Err(MvtError::EmptyLayerName));
+    assert_eq!(
+        Layer::with_extent("", DEFAULT_EXTENT, DEFAULT_BUFFER),
+        Err(MvtError::EmptyLayerName)
+    );
     assert!(Layer::with_extent("a", 512, 0).is_ok());
-    let limit = MVT_COORD_LIMIT as u32;
+    let limit = MAX_COORD;
     assert!(Layer::with_extent("a", limit - 10, 10).is_ok());
     for (extent, buffer) in [(0, 0), (limit, 1), (u32::MAX, 0), (1, u32::MAX)] {
         assert_eq!(
@@ -579,7 +588,7 @@ fn layer_extent_and_buffer_are_validated_at_construction() {
         );
     }
     // The buffer is the clip window: a line 20 units outside survives only with buffer >= 20.
-    let line = [vec![[-20.0, 5.0], [-20.0, 9.0]]];
+    let line = [[[-20.0, 5.0], [-20.0, 9.0]]];
     let mut tight = Layer::with_extent("a", 10, 0).unwrap();
     assert!(!tight.push_lines(None, &line, []));
     let mut loose = Layer::with_extent("a", 10, 20).unwrap();
@@ -590,23 +599,45 @@ fn layer_extent_and_buffer_are_validated_at_construction() {
 fn tile_rejects_empty_and_duplicate_layer_names() {
     assert_eq!(encode_tile(&[]), Ok(Vec::new()));
     assert_eq!(
-        encode_tile(&[Layer::new("")]),
-        Err(MvtError::EmptyLayerName)
-    );
-    assert_eq!(
-        encode_tile(&[Layer::new("a"), Layer::new("b"), Layer::new("a")]),
+        encode_tile(&[
+            Layer::new("a").unwrap(),
+            Layer::new("b").unwrap(),
+            Layer::new("a").unwrap()
+        ]),
         Err(MvtError::DuplicateLayerName {
             name: "a".to_owned()
         })
     );
-    let tile = encode_tile(&[Layer::new("a"), Layer::new("b")]).unwrap();
+    let tile = encode_tile(&[Layer::new("a").unwrap(), Layer::new("b").unwrap()]).unwrap();
     let names: Vec<String> = decode_mvt_tile(&tile).into_iter().map(|l| l.name).collect();
     assert_eq!(names, ["a", "b"]);
+
+    // `encode_tile_into` matches `encode_tile` and leaves `out` untouched on error.
+    let mut buf = vec![0xAA];
+    let err = encode_tile_into(
+        &[Layer::new("dup").unwrap(), Layer::new("dup").unwrap()],
+        &mut buf,
+    );
+    assert_eq!(
+        err,
+        Err(MvtError::DuplicateLayerName {
+            name: "dup".to_owned()
+        })
+    );
+    assert_eq!(buf, [0xAA]);
+
+    buf.clear();
+    encode_tile_into(
+        &[Layer::new("a").unwrap(), Layer::new("b").unwrap()],
+        &mut buf,
+    )
+    .unwrap();
+    assert_eq!(buf, tile);
 }
 
 #[test]
 fn properties_are_interned_and_repeated_keys_keep_the_last_value() {
-    let mut layer = Layer::new("p");
+    let mut layer = Layer::new("p").unwrap();
     let square = Polygon {
         exterior: vec![[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
         holes: Vec::new(),
@@ -653,8 +684,8 @@ fn properties_are_interned_and_repeated_keys_keep_the_last_value() {
 
 #[test]
 fn overwritten_duplicate_property_values_are_not_interned() {
-    let mut layer = Layer::new("l");
-    let line = vec![vec![[0.0, 0.0], [10.0, 10.0]]];
+    let mut layer = Layer::new("l").unwrap();
+    let line = [[[0.0, 0.0], [10.0, 10.0]]];
     let props = (0..1000)
         .map(|i| ("k", Value::Int(i)))
         .chain([("other", Value::Bool(true))]);
@@ -669,12 +700,135 @@ fn overwritten_duplicate_property_values_are_not_interned() {
 
 #[test]
 fn many_distinct_property_keys_are_kept_in_order() {
-    let mut layer = Layer::new("l");
-    let line = vec![vec![[0.0, 0.0], [10.0, 10.0]]];
+    let mut layer = Layer::new("l").unwrap();
+    let line = [[[0.0, 0.0], [10.0, 10.0]]];
     let keys: Vec<String> = (0..10_000).map(|i| format!("k{i}")).collect();
     let props = keys.iter().map(|k| (k.as_str(), Value::Bool(true)));
     assert!(layer.push_lines(None, &line, props));
     let tags = &layer.features[0].tags;
     assert_eq!(tags.len(), 20_000);
     assert!(tags.chunks(2).enumerate().all(|(i, p)| p[0] as usize == i));
+}
+
+#[test]
+fn value_from_numeric_types_and_float_wire_roundtrip() {
+    assert_eq!(Value::from(42_i64), Value::Int(42));
+    assert_eq!(Value::from(0_i64), Value::Int(0));
+    assert_eq!(Value::from(-7_i64), Value::Sint(-7));
+    assert_eq!(Value::from(12_i32), Value::Int(12));
+    assert_eq!(Value::from(-3_i32), Value::Sint(-3));
+    assert_eq!(Value::from(99_u32), Value::Uint(99));
+    assert_eq!(Value::from(1.5_f32), Value::Float(1.5));
+
+    let mut layer = Layer::new("nums").unwrap();
+    let seg = [[[0.0, 0.0], [100.0, 100.0]]];
+    assert!(layer.push_lines(
+        Some(1),
+        &seg,
+        [
+            ("pos_i64", Value::from(42_i64)),
+            ("neg_i64", Value::from(-7_i64)),
+            ("pos_i32", Value::from(12_i32)),
+            ("neg_i32", Value::from(-3_i32)),
+            ("u32", Value::from(99_u32)),
+            ("f32", Value::from(1.5_f32)),
+            ("zero_pos", Value::from(0.0_f32)),
+            ("zero_neg", Value::from(-0.0_f32)),
+        ],
+    ));
+    let tile = encode_tile(&[layer]).unwrap();
+    let decoded = &decode_mvt_tile(&tile)[0];
+    // -0.0f32 and +0.0f32 deduplicate into one interned Value::Float(0.0).
+    assert_eq!(decoded.values.len(), 7);
+    assert_eq!(
+        decoded.values,
+        [
+            Value::Int(42),
+            Value::Sint(-7),
+            Value::Int(12),
+            Value::Sint(-3),
+            Value::Uint(99),
+            Value::Float(1.5),
+            Value::Float(0.0),
+        ]
+    );
+}
+
+#[test]
+fn push_in_bbox_matches_manual_world_to_tile_transform_exactly() {
+    let bbox = Bbox::new(100.0, 200.0, 200.0, 400.0);
+    let extent = 4096u32;
+    let world_lines = [
+        vec![[100.0, 400.0], [150.0, 300.0], [200.0, 200.0]],
+        vec![[125.0, 350.0], [175.0, 250.0]],
+    ];
+    let tile_lines: Vec<Vec<[f64; 2]>> = world_lines
+        .iter()
+        .map(|l| {
+            l.iter()
+                .map(|&[x, y]| {
+                    [
+                        (x - bbox.min_x) * (f64::from(extent) / bbox.width()),
+                        (bbox.max_y - y) * (f64::from(extent) / bbox.height()),
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut direct = Layer::with_extent("c", extent, 64).unwrap();
+    let mut manual = Layer::with_extent("c", extent, 64).unwrap();
+    assert!(direct.push_lines_in_bbox(Some(1), &world_lines, bbox, [("z", Value::from(10.0))]));
+    assert!(manual.push_lines(Some(1), &tile_lines, [("z", Value::from(10.0))]));
+    assert_eq!(
+        encode_tile(&[direct]).unwrap(),
+        encode_tile(&[manual]).unwrap()
+    );
+
+    let world_poly = Polygon {
+        exterior: vec![
+            [110.0, 220.0],
+            [190.0, 220.0],
+            [190.0, 380.0],
+            [110.0, 380.0],
+            [110.0, 220.0],
+        ],
+        holes: vec![vec![
+            [130.0, 260.0],
+            [130.0, 340.0],
+            [170.0, 340.0],
+            [170.0, 260.0],
+            [130.0, 260.0],
+        ]],
+    };
+    let map_ring = |r: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        r.iter()
+            .map(|&[x, y]| {
+                [
+                    (x - bbox.min_x) * (f64::from(extent) / bbox.width()),
+                    (bbox.max_y - y) * (f64::from(extent) / bbox.height()),
+                ]
+            })
+            .collect()
+    };
+    let tile_poly = Polygon {
+        exterior: map_ring(&world_poly.exterior),
+        holes: world_poly.holes.iter().map(|h| map_ring(h)).collect(),
+    };
+
+    let mut direct_p = Layer::with_extent("p", extent, 64).unwrap();
+    let mut manual_p = Layer::with_extent("p", extent, 64).unwrap();
+    assert!(direct_p.push_polygons_in_bbox(Some(2), std::slice::from_ref(&world_poly), bbox, []));
+    assert!(manual_p.push_polygons(Some(2), &[tile_poly], []));
+    assert_eq!(
+        encode_tile(&[direct_p]).unwrap(),
+        encode_tile(&[manual_p]).unwrap()
+    );
+
+    // Invalid / inverted / non-finite bbox returns false without adding a feature.
+    let mut bad = Layer::new("bad").unwrap();
+    assert!(!bad.push_lines_in_bbox(None, &world_lines, [10.0, 0.0, 10.0, 10.0], []));
+    assert!(!bad.push_lines_in_bbox(None, &world_lines, [f64::NAN, 0.0, 1.0, 1.0], []));
+    assert!(!bad.push_polygons_in_bbox(None, &[world_poly], [0.0, 10.0, 10.0, 0.0], []));
+    assert!(bad.is_empty());
 }
