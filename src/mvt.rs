@@ -367,15 +367,24 @@ impl Layer {
         if geometry.is_empty() {
             return false;
         }
-        let mut pairs: Vec<[u32; 2]> = Vec::new();
+        // MVT 2.1 §4.4: a key may appear at most once per feature; the last value wins.
+        // Dedup first (ordered vector + key -> slot map), intern only the surviving values.
+        let mut slots: HashMap<&str, usize> = HashMap::new();
+        let mut kept: Vec<(&str, Value)> = Vec::new();
         for (k, v) in props {
+            match slots.get(k) {
+                Some(&slot) => kept[slot].1 = v,
+                None => {
+                    slots.insert(k, kept.len());
+                    kept.push((k, v));
+                }
+            }
+        }
+        let mut pairs: Vec<[u32; 2]> = Vec::with_capacity(kept.len());
+        for (k, v) in kept {
             let ki = self.intern_key(k);
             let vi = self.intern_value(v);
-            // MVT 2.1 §4.4: a key may appear at most once per feature.
-            match pairs.iter_mut().find(|pair| pair[0] == ki) {
-                Some(pair) => pair[1] = vi,
-                None => pairs.push([ki, vi]),
-            }
+            pairs.push([ki, vi]);
         }
         let tags = pairs.into_iter().flatten().collect();
         self.features.push(Feature {

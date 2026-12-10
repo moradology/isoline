@@ -638,16 +638,43 @@ fn properties_are_interned_and_repeated_keys_keep_the_last_value() {
     assert_eq!(
         decoded.values,
         [
-            Value::String("water".into()),
-            Value::Double(2.5),
             Value::String("lake".into()),
+            Value::Double(2.5),
             Value::Bool(true),
             Value::Uint(7),
         ]
     );
     assert_eq!(decoded.features[0].id, Some(3));
-    assert_eq!(decoded.features[0].tags, [0, 2, 1, 1]);
+    assert_eq!(decoded.features[0].tags, [0, 0, 1, 1]);
     assert_eq!(decoded.features[1].id, None);
-    assert_eq!(decoded.features[1].tags, [2, 3, 3, 4]);
+    assert_eq!(decoded.features[1].tags, [2, 2, 3, 3]);
     assert_eq!(decoded.features[1].geom_type, GeomType::Polygon as u32);
+}
+
+#[test]
+fn overwritten_duplicate_property_values_are_not_interned() {
+    let mut layer = Layer::new("l");
+    let line = vec![vec![[0.0, 0.0], [10.0, 10.0]]];
+    let props = (0..1000)
+        .map(|i| ("k", Value::Int(i)))
+        .chain([("other", Value::Bool(true))]);
+    assert!(layer.push_lines(None, &line, props));
+    assert_eq!(layer.values.len(), 2);
+    assert_eq!(layer.features[0].tags.len(), 4);
+    assert_eq!(
+        layer.values[layer.features[0].tags[1] as usize],
+        Value::Int(999)
+    );
+}
+
+#[test]
+fn many_distinct_property_keys_are_kept_in_order() {
+    let mut layer = Layer::new("l");
+    let line = vec![vec![[0.0, 0.0], [10.0, 10.0]]];
+    let keys: Vec<String> = (0..10_000).map(|i| format!("k{i}")).collect();
+    let props = keys.iter().map(|k| (k.as_str(), Value::Bool(true)));
+    assert!(layer.push_lines(None, &line, props));
+    let tags = &layer.features[0].tags;
+    assert_eq!(tags.len(), 20_000);
+    assert!(tags.chunks(2).enumerate().all(|(i, p)| p[0] as usize == i));
 }
