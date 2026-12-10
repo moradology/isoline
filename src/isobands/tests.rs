@@ -250,3 +250,13 @@ fn rings_that_collapse_in_world_coordinates_are_not_emitted() {
         }
     }
 }
+
+#[test]
+fn translated_grid_keeps_its_isoband() {
+    let off = (1u64 << 50) as f64;
+    let grid = NodeGrid::vertices([off, 0.0, off + 1.0, 1.0], 2, 2, vec![0.5; 4]).unwrap();
+    let bands = grid.isobands(&[0.0, 1.0], Limits::UNLIMITED).unwrap();
+    assert_eq!(bands.len(), 1);
+    assert_eq!(bands[0].polygons.len(), 1);
+    assert_eq!(shoelace_2x_f64(&bands[0].polygons[0].exterior).abs(), 2.0);
+}
