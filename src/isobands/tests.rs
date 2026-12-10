@@ -138,7 +138,7 @@ fn breaks_must_be_finite_and_strictly_increasing() {
 }
 
 #[test]
-fn exteriors_are_clockwise_and_holes_counter_clockwise_in_world_space() {
+fn exteriors_are_ccw_and_holes_cw_in_world_space_rfc7946() {
     // A ring of 1s around a 0 centre: the [0.5, 2) band is a donut.
     let vals = vec![
         0.0, 0.0, 0.0, 0.0, 0.0, //
@@ -154,12 +154,12 @@ fn exteriors_are_clockwise_and_holes_counter_clockwise_in_world_space() {
     let poly = &bands[0].polygons[0];
     assert_eq!(poly.holes.len(), 1);
     assert!(
-        shoelace_2x_f64(&poly.exterior) < 0.0,
-        "exterior must be CW (Y-up)"
+        shoelace_2x_f64(&poly.exterior) > 0.0,
+        "exterior must be CCW (RFC 7946, Y-up)"
     );
     assert!(
-        shoelace_2x_f64(&poly.holes[0]) > 0.0,
-        "hole must be CCW (Y-up)"
+        shoelace_2x_f64(&poly.holes[0]) < 0.0,
+        "hole must be CW (RFC 7946, Y-up)"
     );
 }
 
@@ -235,10 +235,10 @@ fn hair_thin_annulus_nests_its_hole_despite_near_coincident_boundaries() {
             let net = shoelace_2x_f64(&p.exterior)
                 + p.holes.iter().map(|h| shoelace_2x_f64(h)).sum::<f64>();
             assert!(
-                net <= 1e-9,
-                "polygon area must be non-negative (CW, Y-up): {net}"
+                net >= -1e-9,
+                "polygon area must be non-negative (CCW, Y-up): {net}"
             );
-            -0.5 * net
+            0.5 * net
         })
         .sum();
     assert!((total - 160.0).abs() < 1e-9, "area {total} != 160");
@@ -256,9 +256,9 @@ fn rings_that_collapse_in_world_coordinates_are_not_emitted() {
         .isobands_with_limits(&[-1000.0, tiny, 1000.0], Limits::UNLIMITED)
         .unwrap();
     for poly in bands.iter().flat_map(|b| &b.polygons) {
-        assert!(shoelace_2x_f64(&poly.exterior) < 0.0, "{poly:?}");
+        assert!(shoelace_2x_f64(&poly.exterior) > 0.0, "{poly:?}");
         for hole in &poly.holes {
-            assert!(shoelace_2x_f64(hole) > 0.0, "{poly:?}");
+            assert!(shoelace_2x_f64(hole) < 0.0, "{poly:?}");
         }
     }
 }

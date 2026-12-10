@@ -70,27 +70,33 @@ pub(crate) fn polygonize<T: Scalar>(
     }
 
     let mut out = Vec::with_capacity(by_class.len());
+    let mut out_adj: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+    let mut visited: Vec<bool> = Vec::new();
+    let mut corner_loop: Vec<[u32; 2]> = Vec::new();
+    let mut junctions: HashMap<[u32; 2], usize> = HashMap::new();
+    let mut simplified: Vec<[i32; 2]> = Vec::new();
 
     for (cls, edges) in by_class {
         if edges.is_empty() {
             continue;
         }
-        let mut out_adj: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+        out_adj.clear();
         for (idx, &(u, _)) in edges.iter().enumerate() {
             out_adj.entry(u).or_default().push(idx);
         }
 
-        let mut visited = vec![false; edges.len()];
+        visited.clear();
+        visited.resize(edges.len(), false);
         let mut raw_rings: Vec<TracedRing> = Vec::new();
 
-        let mut emit_cycle = |corner_loop: &[[u32; 2]]| -> Result<(), Error> {
+        let mut emit_cycle = |loop_pts: &[[u32; 2]]| -> Result<(), Error> {
             // Merge collinear vertices along straight orthogonal pixel runs.
-            let n = corner_loop.len();
-            let mut simplified: Vec<[i32; 2]> = Vec::with_capacity(n);
+            let n = loop_pts.len();
+            simplified.clear();
             for i in 0..n {
-                let p = corner_loop[(i + n - 1) % n];
-                let c = corner_loop[i];
-                let q = corner_loop[(i + 1) % n];
+                let p = loop_pts[(i + n - 1) % n];
+                let c = loop_pts[i];
+                let q = loop_pts[(i + 1) % n];
                 let dx1 = i64::from(c[0]) - i64::from(p[0]);
                 let dy1 = i64::from(c[1]) - i64::from(p[1]);
                 let dx2 = i64::from(q[0]) - i64::from(c[0]);
@@ -131,13 +137,14 @@ pub(crate) fn polygonize<T: Scalar>(
             visited[start_idx] = true;
             let (start_v, mut cur_v) = edges[start_idx];
             let mut prev_v = start_v;
-            let mut corner_loop: Vec<[u32; 2]> = vec![start_v];
+            corner_loop.clear();
+            corner_loop.push(start_v);
             if cur_v != start_v {
                 corner_loop.push(cur_v);
             }
 
             // Only corners with multiple outgoing edges can recur on the active walk.
-            let mut junctions = HashMap::new();
+            junctions.clear();
             while cur_v != start_v {
                 let Some(cands) = out_adj.get(&cur_v) else {
                     break;

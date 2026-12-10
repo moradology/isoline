@@ -37,14 +37,14 @@ impl Scalar for f32 {
 /// Backing storage accepted by [`NodeGrid`] and [`CellGrid`] constructors.
 ///
 /// Implemented for borrowed (`&[T]`, `&Vec<T>`, `&[T; N]`, `&Box<[T]>`, `&Cow<[T]>`,
-/// `&mut [T]`, `&mut Vec<T>`) and owned (`Vec<T>`, `Box<[T]>`, `Cow<[T]>`, `[T; N]`) buffers
+/// `&mut [T]`, `&mut Vec<T>`) and owned (`Vec<T>`, `Box<[T]>`, `Cow<[T]>`) buffers
 /// so callers never need `&values[..]` ceremony or unnecessary copies.
 pub trait GridValues<'a, T: Scalar>: private::Sealed {
     /// Convert into borrowed or owned slice storage.
     fn into_cow(self) -> Cow<'a, [T]>;
 }
 
-impl<'a, T: Scalar> private::Sealed for &'a [T] {}
+impl<T: Scalar> private::Sealed for &[T] {}
 impl<'a, T: Scalar> GridValues<'a, T> for &'a [T] {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
@@ -52,7 +52,7 @@ impl<'a, T: Scalar> GridValues<'a, T> for &'a [T] {
     }
 }
 
-impl<'a, T: Scalar> private::Sealed for &'a mut [T] {}
+impl<T: Scalar> private::Sealed for &mut [T] {}
 impl<'a, T: Scalar> GridValues<'a, T> for &'a mut [T] {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
@@ -60,7 +60,7 @@ impl<'a, T: Scalar> GridValues<'a, T> for &'a mut [T] {
     }
 }
 
-impl<'a, T: Scalar> private::Sealed for &'a Vec<T> {}
+impl<T: Scalar> private::Sealed for &Vec<T> {}
 impl<'a, T: Scalar> GridValues<'a, T> for &'a Vec<T> {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
@@ -68,7 +68,7 @@ impl<'a, T: Scalar> GridValues<'a, T> for &'a Vec<T> {
     }
 }
 
-impl<'a, T: Scalar> private::Sealed for &'a mut Vec<T> {}
+impl<T: Scalar> private::Sealed for &mut Vec<T> {}
 impl<'a, T: Scalar> GridValues<'a, T> for &'a mut Vec<T> {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
@@ -92,7 +92,7 @@ impl<'a, T: Scalar> GridValues<'a, T> for Box<[T]> {
     }
 }
 
-impl<'a, T: Scalar> private::Sealed for &'a Box<[T]> {}
+impl<T: Scalar> private::Sealed for &Box<[T]> {}
 impl<'a, T: Scalar> GridValues<'a, T> for &'a Box<[T]> {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
@@ -100,7 +100,7 @@ impl<'a, T: Scalar> GridValues<'a, T> for &'a Box<[T]> {
     }
 }
 
-impl<'a, T: Scalar> private::Sealed for Cow<'a, [T]> {}
+impl<T: Scalar> private::Sealed for Cow<'_, [T]> {}
 impl<'a, T: Scalar> GridValues<'a, T> for Cow<'a, [T]> {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
@@ -108,7 +108,7 @@ impl<'a, T: Scalar> GridValues<'a, T> for Cow<'a, [T]> {
     }
 }
 
-impl<'a, 'b, T: Scalar> private::Sealed for &'a Cow<'b, [T]> {}
+impl<T: Scalar> private::Sealed for &Cow<'_, [T]> {}
 impl<'a, 'b, T: Scalar> GridValues<'a, T> for &'a Cow<'b, [T]> {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
@@ -116,19 +116,11 @@ impl<'a, 'b, T: Scalar> GridValues<'a, T> for &'a Cow<'b, [T]> {
     }
 }
 
-impl<'a, T: Scalar, const N: usize> private::Sealed for &'a [T; N] {}
+impl<T: Scalar, const N: usize> private::Sealed for &[T; N] {}
 impl<'a, T: Scalar, const N: usize> GridValues<'a, T> for &'a [T; N] {
     #[inline]
     fn into_cow(self) -> Cow<'a, [T]> {
         Cow::Borrowed(self.as_slice())
-    }
-}
-
-impl<T: Scalar, const N: usize> private::Sealed for [T; N] {}
-impl<'a, T: Scalar, const N: usize> GridValues<'a, T> for [T; N] {
-    #[inline]
-    fn into_cow(self) -> Cow<'a, [T]> {
-        Cow::Owned(self.to_vec())
     }
 }
 

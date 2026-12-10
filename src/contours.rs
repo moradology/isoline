@@ -111,6 +111,54 @@ struct Segment {
     p1: [f64; 2],
 }
 
+/// Inline 2-slot segment adjacency for a grid edge.
+///
+/// Every marching-squares grid edge is shared by at most two adjacent cells, so storing up to
+/// two segment indices inline eliminates millions of per-edge `Vec` heap allocations.
+#[derive(Clone, Copy)]
+struct EdgeSlots([u32; 2]);
+
+impl EdgeSlots {
+    const EMPTY: u32 = u32::MAX;
+
+    #[inline]
+    fn new(first: u32) -> Self {
+        Self([first, Self::EMPTY])
+    }
+
+    #[inline]
+    fn push(&mut self, seg: u32) {
+        if self.0[0] == Self::EMPTY {
+            self.0[0] = seg;
+        } else {
+            debug_assert_eq!(
+                self.0[1],
+                Self::EMPTY,
+                "grid edge shared by more than two contour segments"
+            );
+            self.0[1] = seg;
+        }
+    }
+
+    #[inline]
+    fn single(self) -> Option<usize> {
+        (self.0[0] != Self::EMPTY && self.0[1] == Self::EMPTY).then_some(self.0[0] as usize)
+    }
+
+    #[inline]
+    fn next_unvisited(self, visited: &[bool]) -> Option<usize> {
+        let a = self.0[0];
+        if a != Self::EMPTY && !visited[a as usize] {
+            return Some(a as usize);
+        }
+        let b = self.0[1];
+        if b != Self::EMPTY && !visited[b as usize] {
+            return Some(b as usize);
+        }
+        None
+    }
+}
+
 /// March all requested `levels` across `grid` and stitch segments into topological chains.
 ///
 /// Segments are charged against the edge budget (and, since every segment becomes at least
@@ -126,10 +174,15 @@ pub(crate) fn march<T: Scalar>(
     let h = grid.height;
     let mut budget = Budget::new(limits, true);
 
+    let mut segs: Vec<Segment> = Vec::new();
+    let mut adj: HashMap<EdgeKey, EdgeSlots> = HashMap::new();
+    let mut visited: Vec<bool> = Vec::new();
+    let mut open_starts: Vec<(EdgeKey, usize)> = Vec::new();
     let mut out = Vec::new();
+
     for &z in levels {
-        let mut segs: Vec<Segment> = Vec::new();
-        let mut adj: HashMap<EdgeKey, Vec<usize>> = HashMap::new();
+        segs.clear();
+        adj.clear();
 
         let edge_vertex = |axis_edge: CellEdge,
                            c: usize,
@@ -211,15 +264,20 @@ pub(crate) fn march<T: Scalar>(
                 let mut push_pair = |ea: CellEdge, eb: CellEdge| {
                     let (k0, p0) = edge_vertex(ea, c, r, tl, tr, br, bl);
                     let (k1, p1) = edge_vertex(eb, c, r, tl, tr, br, bl);
-                    let idx = segs.len();
+                    debug_assert!(segs.len() < EdgeSlots::EMPTY as usize);
+                    let idx = segs.len() as u32;
                     segs.push(Segment {
                         e0: k0,
                         p0,
                         e1: k1,
                         p1,
                     });
-                    adj.entry(k0).or_default().push(idx);
-                    adj.entry(k1).or_default().push(idx);
+                    adj.entry(k0)
+                        .and_modify(|s| s.push(idx))
+                        .or_insert_with(|| EdgeSlots::new(idx));
+                    adj.entry(k1)
+                        .and_modify(|s| s.push(idx))
+                        .or_insert_with(|| EdgeSlots::new(idx));
                 };
 
                 level_segments(mask, [tl, tr, br, bl], z, &mut push_pair);
@@ -231,7 +289,7 @@ pub(crate) fn march<T: Scalar>(
             continue;
         }
 
-        let lines = chain_segments(&segs, &adj, &mut budget)?;
+        let lines = chain_segments(&segs, &adj, &mut visited, &mut open_starts, &mut budget)?;
         if !lines.is_empty() {
             out.push(Contour { level: z, lines });
         }
@@ -242,7 +300,7 @@ pub(crate) fn march<T: Scalar>(
 
 fn walk_chain(
     segs: &[Segment],
-    adj: &HashMap<EdgeKey, Vec<usize>>,
+    adj: &HashMap<EdgeKey, EdgeSlots>,
     visited: &mut [bool],
     start_seg: usize,
     start_edge: EdgeKey,
@@ -258,9 +316,8 @@ fn walk_chain(
     let mut pts = vec![first_pt, cur_pt];
     budget.charge_vertices(2)?;
 
-    while let Some(neighbors) = adj.get(&cur_edge) {
-        let next_seg = neighbors.iter().copied().find(|&idx| !visited[idx]);
-        let Some(ns) = next_seg else {
+    while let Some(&slots) = adj.get(&cur_edge) {
+        let Some(ns) = slots.next_unvisited(visited) else {
             if cur_edge == start_edge && pts.len() >= 3 {
                 pts.push(pts[0]);
                 budget.charge_vertices(1)?;
@@ -290,17 +347,21 @@ fn walk_chain(
 
 fn chain_segments(
     segs: &[Segment],
-    adj: &HashMap<EdgeKey, Vec<usize>>,
+    adj: &HashMap<EdgeKey, EdgeSlots>,
+    visited: &mut Vec<bool>,
+    open_starts: &mut Vec<(EdgeKey, usize)>,
     budget: &mut Budget,
 ) -> Result<Vec<Vec<[f64; 2]>>, Error> {
-    let mut visited = vec![false; segs.len()];
+    visited.clear();
+    visited.resize(segs.len(), false);
     let mut chains = Vec::new();
 
     // Pass 1: open polylines anchored at degree-1 boundary / nodata endpoints (sorted deterministically).
-    let mut open_starts: Vec<(EdgeKey, usize)> = adj
-        .iter()
-        .filter_map(|(&ek, list)| (list.len() == 1).then_some((ek, list[0])))
-        .collect();
+    open_starts.clear();
+    open_starts.extend(
+        adj.iter()
+            .filter_map(|(&ek, &slots)| slots.single().map(|seg_i| (ek, seg_i))),
+    );
     open_starts.sort_unstable_by_key(|&(ek, seg_i)| {
         let ax = match ek.axis {
             EdgeAxis::H => 0u8,
@@ -308,16 +369,16 @@ fn chain_segments(
         };
         (ax, ek.row, ek.col, seg_i)
     });
-    for (ek, seg_i) in open_starts {
+    for &(ek, seg_i) in open_starts.iter() {
         if !visited[seg_i] {
-            chains.push(walk_chain(segs, adj, &mut visited, seg_i, ek, budget)?);
+            chains.push(walk_chain(segs, adj, visited, seg_i, ek, budget)?);
         }
     }
 
     // Pass 2: remaining interior closed rings.
     for (seg_i, seg) in segs.iter().enumerate() {
         if !visited[seg_i] {
-            chains.push(walk_chain(segs, adj, &mut visited, seg_i, seg.e0, budget)?);
+            chains.push(walk_chain(segs, adj, visited, seg_i, seg.e0, budget)?);
         }
     }
 

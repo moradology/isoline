@@ -1,7 +1,11 @@
 //! Optional [`geo_types`] conversions (enabled by the `geo-types` feature).
 //!
-//! Rings are emitted closed (`first == last`) exactly as the extractors produce them;
-//! [`geo_types::LineString`] keeps them that way.
+//! # Winding order
+//!
+//! Rings are emitted closed (`first == last`) exactly as the extractors produce them,
+//! following the **RFC 7946 right-hand rule** in north-up (Y-up) world coordinates
+//! (counter-clockwise exteriors, clockwise holes). [`geo_types::LineString`] and
+//! [`geo_types::Polygon`] preserve that orientation directly.
 
 use geo_types::{Coord, LineString, MultiLineString, MultiPolygon};
 
@@ -83,6 +87,13 @@ mod tests {
         assert_eq!(mp.0.len(), 1);
         assert_eq!(mp.0[0].interiors().len(), 1);
         assert!(mp.0[0].exterior().is_closed());
+        // Verify RFC 7946 winding is preserved through geo_types conversion (CCW ext, CW hole).
+        let signed = |ls: &LineString<f64>| -> f64 {
+            let pts: Vec<[f64; 2]> = ls.0.iter().map(|c| [c.x, c.y]).collect();
+            crate::geom::shoelace_2x_f64(&pts)
+        };
+        assert!(signed(mp.0[0].exterior()) > 0.0);
+        assert!(signed(&mp.0[0].interiors()[0]) < 0.0);
 
         let grid = NodeGrid::vertices([0.0, 0.0, 2.0, 2.0], 3, 3, &vals).unwrap();
         let contour = &grid

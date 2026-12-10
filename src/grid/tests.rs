@@ -155,12 +155,10 @@ fn borrowed_and_owned_values_are_equivalent() {
     let borrowed = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &vals).unwrap();
     let sliced = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &vals[..]).unwrap();
     let owned = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vals.clone()).unwrap();
-    let from_arr = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, [0.0, 1.0, 2.0, 3.0]).unwrap();
     let from_arr_ref =
         NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &[0.0, 1.0, 2.0, 3.0]).unwrap();
     assert_eq!(borrowed, sliced);
     assert_eq!(borrowed, owned);
-    assert_eq!(borrowed, from_arr);
     assert_eq!(borrowed, from_arr_ref);
     assert!(matches!(borrowed.raster.values, Cow::Borrowed(_)));
     assert!(matches!(from_arr_ref.raster.values, Cow::Borrowed(_)));

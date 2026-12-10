@@ -42,6 +42,53 @@ struct DirSeg {
     gv: [f64; 2],
 }
 
+struct BandScratch {
+    segs: Vec<DirSeg>,
+    out_adj: HashMap<TopoVertex, Vec<usize>>,
+    visited: Vec<bool>,
+}
+
+impl BandScratch {
+    fn new() -> Self {
+        Self {
+            segs: Vec::new(),
+            out_adj: HashMap::new(),
+            visited: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.segs.clear();
+        self.out_adj.clear();
+        self.visited.clear();
+    }
+
+    #[inline]
+    fn push_seg(
+        &mut self,
+        u: TopoVertex,
+        v: TopoVertex,
+        pu: [f64; 2],
+        pv: [f64; 2],
+        gu: [f64; 2],
+        gv: [f64; 2],
+    ) {
+        if u == v {
+            return;
+        }
+        let idx = self.segs.len();
+        self.segs.push(DirSeg {
+            u,
+            v,
+            pu,
+            pv,
+            gu,
+            gv,
+        });
+        self.out_adj.entry(u).or_default().push(idx);
+    }
+}
+
 /// March filled `[breaks[i], breaks[i+1])` isobands across `grid`.
 ///
 /// Directed band-boundary segments are charged against the edge budget (and, since every
@@ -77,35 +124,12 @@ pub(crate) fn march<T: Scalar>(
         }
     }
 
+    let mut scratch = BandScratch::new();
     let mut out = Vec::new();
 
     for pair in breaks.windows(2) {
         let [lo, hi] = [pair[0], pair[1]];
-        let mut segs: Vec<DirSeg> = Vec::new();
-        let mut out_adj: HashMap<TopoVertex, Vec<usize>> = HashMap::new();
-        let pushed = std::cell::Cell::new(0usize);
-
-        let mut push_seg = |u: TopoVertex,
-                            v: TopoVertex,
-                            pu: [f64; 2],
-                            pv: [f64; 2],
-                            gu: [f64; 2],
-                            gv: [f64; 2]| {
-            if u == v {
-                return;
-            }
-            pushed.set(pushed.get() + 1);
-            let idx = segs.len();
-            segs.push(DirSeg {
-                u,
-                v,
-                pu,
-                pv,
-                gu,
-                gv,
-            });
-            out_adj.entry(u).or_default().push(idx);
-        };
+        scratch.clear();
 
         let edge_pt = |side: CellEdge,
                        c: usize,
@@ -210,6 +234,8 @@ pub(crate) fn march<T: Scalar>(
                     continue;
                 }
 
+                let before = scratch.segs.len();
+
                 // Orient the lower and upper isolines in opposite directions to bound [lo, hi).
                 for (z, kind, above) in [
                     (lo, ThresholdKind::Lo, above_lo),
@@ -234,7 +260,7 @@ pub(crate) fn march<T: Scalar>(
                         };
                         let (u, pu, gu) = point(from);
                         let (v, pv, gv) = point(to);
-                        push_seg(u, v, pu, pv, gu, gv);
+                        scratch.push_seg(u, v, pu, pv, gu, gv);
                     });
                 }
 
@@ -298,45 +324,45 @@ pub(crate) fn march<T: Scalar>(
                     let g1 = [c1 as f64, r1 as f64];
 
                     match (s0, s1) {
-                        (1, 1) => push_seg(k0, k1, p0, p1, g0, g1),
+                        (1, 1) => scratch.push_seg(k0, k1, p0, p1, g0, g1),
                         (0, 1) => {
                             let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
-                            push_seg(el, k1, pl, p1, gl, g1);
+                            scratch.push_seg(el, k1, pl, p1, gl, g1);
                         }
                         (1, 0) => {
                             let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
-                            push_seg(k0, el, p0, pl, g0, gl);
+                            scratch.push_seg(k0, el, p0, pl, g0, gl);
                         }
                         (1, 2) => {
                             let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
-                            push_seg(k0, eh, p0, ph, g0, gh);
+                            scratch.push_seg(k0, eh, p0, ph, g0, gh);
                         }
                         (2, 1) => {
                             let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
-                            push_seg(eh, k1, ph, p1, gh, g1);
+                            scratch.push_seg(eh, k1, ph, p1, gh, g1);
                         }
                         (0, 2) => {
                             let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
                             let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
-                            push_seg(el, eh, pl, ph, gl, gh);
+                            scratch.push_seg(el, eh, pl, ph, gl, gh);
                         }
                         (2, 0) => {
                             let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
                             let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
-                            push_seg(eh, el, ph, pl, gh, gl);
+                            scratch.push_seg(eh, el, ph, pl, gh, gl);
                         }
                         _ => {}
                     }
                 }
-                budget.charge_edges(pushed.replace(0))?;
+                budget.charge_edges(scratch.segs.len() - before)?;
             }
         }
 
-        if segs.is_empty() {
+        if scratch.segs.is_empty() {
             continue;
         }
 
-        let rings = trace_closed_rings(&segs, &out_adj, &mut budget)?;
+        let rings = trace_closed_rings(&mut scratch, &mut budget)?;
         let polygons = nest_rings(rings)?;
         if !polygons.is_empty() {
             out.push(Isoband {
@@ -366,11 +392,14 @@ pub(crate) struct TracedRing {
 /// Trace closed directed loops from half-edges, breaking ties at pinch corners via rightmost turn
 /// (smallest CCW angle from incoming back-vector in `(col, row)` Y-down space).
 fn trace_closed_rings(
-    segs: &[DirSeg],
-    out_adj: &HashMap<TopoVertex, Vec<usize>>,
+    scratch: &mut BandScratch,
     budget: &mut Budget,
 ) -> Result<Vec<TracedRing>, Error> {
-    let mut visited = vec![false; segs.len()];
+    let segs = &scratch.segs;
+    let out_adj = &scratch.out_adj;
+    let visited = &mut scratch.visited;
+    visited.clear();
+    visited.resize(segs.len(), false);
     let mut rings = Vec::new();
 
     for start_idx in 0..segs.len() {
@@ -393,7 +422,7 @@ fn trace_closed_rings(
                 break;
             };
             let Some(next_idx) =
-                super::take_rightmost_unvisited(prev_g, cur_g, cands, &mut visited, |i| segs[i].gv)
+                super::take_rightmost_unvisited(prev_g, cur_g, cands, visited, |i| segs[i].gv)
             else {
                 break;
             };
@@ -539,8 +568,12 @@ pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> 
                 ],
                 |[a, b, c, d], &[x, y]| [a.min(x), b.min(y), c.max(x), d.max(y)],
             );
+            let mut exterior = std::mem::take(&mut ring.world);
+            // Grid tracing yields CW in Y-down (CW in Y-up after reflection); reverse to
+            // RFC 7946 CCW exterior in Y-up world coordinates.
+            exterior.reverse();
             let polygon = Polygon {
-                exterior: std::mem::take(&mut ring.world),
+                exterior,
                 holes: Vec::new(),
             };
             exteriors.push((polygon, ring, bbox));
@@ -552,7 +585,7 @@ pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> 
     // Sort exteriors ascending by area so each hole matches the tightest enclosing island first.
     exteriors.sort_by(|a, b| a.1.area2.total_cmp(&b.1.area2));
 
-    for hole in holes {
+    for mut hole in holes {
         let [x, y] = interior_point(&hole.grid);
         let min_area2 = -hole.area2 - hole.noise;
         let owner = exteriors.iter_mut().find(|(_, ext, bbox)| {
@@ -567,6 +600,8 @@ pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> 
             return Err(Error::Topology("hole has no enclosing exterior ring"));
         };
         if hole.visible {
+            // Reverse to RFC 7946 CW hole in Y-up world coordinates.
+            hole.world.reverse();
             poly.holes.push(hole.world);
         }
     }
