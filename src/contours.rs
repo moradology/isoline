@@ -751,28 +751,14 @@ fn chain_segments(
     });
     for (ek, seg_i) in open_starts {
         if !visited[seg_i] {
-            chains.push(walk_chain(
-                segs,
-                adj,
-                &mut visited,
-                seg_i,
-                ek,
-                budget,
-            )?);
+            chains.push(walk_chain(segs, adj, &mut visited, seg_i, ek, budget)?);
         }
     }
 
     // Pass 2: remaining interior closed rings.
     for (seg_i, seg) in segs.iter().enumerate() {
         if !visited[seg_i] {
-            chains.push(walk_chain(
-                segs,
-                adj,
-                &mut visited,
-                seg_i,
-                seg.e0,
-                budget,
-            )?);
+            chains.push(walk_chain(segs, adj, &mut visited, seg_i, seg.e0, budget)?);
         }
     }
 

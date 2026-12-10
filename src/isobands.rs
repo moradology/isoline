@@ -6,8 +6,7 @@
 use std::collections::HashMap;
 
 use super::contours::{
-    CellEdge, ContourGrid, EdgeAxis, Budget, EdgeKey, ExtractLimits,
-    interp_edge, level_segments,
+    Budget, CellEdge, ContourGrid, EdgeAxis, EdgeKey, ExtractLimits, interp_edge, level_segments,
 };
 use crate::geom::shoelace_2x_f64;
 

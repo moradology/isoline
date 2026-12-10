@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::contours::{ContourGrid, Budget, ExtractLimits};
+use super::contours::{Budget, ContourGrid, ExtractLimits};
 use super::isobands::nest_rings;
 use crate::geom::shoelace_2x_i128;
 
