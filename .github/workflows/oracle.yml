@@ -1,0 +1,28 @@
+name: Oracle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
+
+jobs:
+  gdal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Regenerate GDAL fixtures (pinned GDAL 3.12.2 via rasterio==1.5.2)
+        run: oracle/run.sh "$RUNNER_TEMP/gdal_oracle.txt"
+      - name: Checked-in fixture matches the regenerated GDAL output
+        run: diff -u tests/fixtures/gdal_oracle.txt "$RUNNER_TEMP/gdal_oracle.txt"
+      - name: Differential test against the fresh fixture
+        run: cargo test --test gdal_oracle
