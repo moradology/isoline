@@ -153,3 +153,15 @@ fn borrowed_and_owned_values_are_equivalent() {
     let nodata = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![f64::NAN; 4]).unwrap();
     assert_eq!(nodata.finite_min_max(), None);
 }
+
+#[test]
+fn outer_nodes_return_the_supplied_bbox_edges() {
+    // `maxx - minx` rounds to 1e16, so `origin + step * 1` would reconstruct x = 0, not 1.
+    let bbox = [-1e16, -1e16, 1.0, 1.0];
+    let g = NodeGrid::vertices(bbox, 2, 2, vec![0.0; 4]).unwrap();
+    assert_eq!(g.raster.node_xy(1, 0)[0], 1.0);
+    assert_eq!(g.raster.node_xy(0, 1)[1], -1e16);
+    assert_eq!(g.raster.node_xy(0, 0), [-1e16, 1.0]);
+    let c = CellGrid::new(bbox, 1, 1, vec![0.0]).unwrap();
+    assert_eq!(c.raster.node_xy(1, 1), [1.0, -1e16]);
+}

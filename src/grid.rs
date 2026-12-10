@@ -97,6 +97,11 @@ pub(crate) struct Raster<'a> {
     pub(crate) origin_y: f64,
     pub(crate) step_x: f64,
     pub(crate) step_y: f64,
+    /// Supplied `[maxx, miny]`, returned verbatim for the outer column / row so adjacent
+    /// grids agree on their shared edge even when `origin + n * step` would round.
+    far_xy: [f64; 2],
+    /// Column / row index lying on the far bbox edge (`usize::MAX` if none, e.g. pixel centres).
+    far_idx: [usize; 2],
     pub(crate) values: Cow<'a, [f64]>,
 }
 
@@ -192,6 +197,11 @@ impl Raster<'_> {
             origin_y: maxy - inset * dy,
             step_x: dx,
             step_y: -dy,
+            far_xy: [maxx, miny],
+            far_idx: match layout {
+                Layout::PixelCenters => [usize::MAX; 2],
+                _ => [layout.intervals(width), layout.intervals(height)],
+            },
             values,
         })
     }
@@ -200,8 +210,16 @@ impl Raster<'_> {
     #[inline(always)]
     pub(crate) fn node_xy(&self, col: usize, row: usize) -> [f64; 2] {
         [
-            self.origin_x + (col as f64) * self.step_x,
-            self.origin_y + (row as f64) * self.step_y,
+            if col == self.far_idx[0] {
+                self.far_xy[0]
+            } else {
+                self.origin_x + (col as f64) * self.step_x
+            },
+            if row == self.far_idx[1] {
+                self.far_xy[1]
+            } else {
+                self.origin_y + (row as f64) * self.step_y
+            },
         ]
     }
 }
