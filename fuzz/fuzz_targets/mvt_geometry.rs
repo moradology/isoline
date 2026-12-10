@@ -1,29 +1,28 @@
-//! Fuzz MVT line / polygon encoding against an independent decoder.
+//! Fuzz MVT line / polygon encoding against an independent tile decoder.
 //!
 //! Inputs: arbitrary lines and polygons with extreme `i32`, fractional, huge, and non-finite
-//! coordinates under default, maximal, zero, and negative `extent` / `buffer`.
+//! coordinates under default, maximal, minimal, zero, and invalid `extent` / `buffer`.
 //!
 //! Invariants:
-//! - no panic or integer overflow: `i128` shoelace agrees with an independent trapezoid sum and
-//!   `shoelace_2x_i64` is its saturation; every decoded coordinate stays inside the clip window,
+//! - `Layer::with_extent` accepts exactly `0 < extent` and `extent + buffer <= 2^30 - 1`;
+//! - no panic or integer overflow: every decoded coordinate stays inside the clip window,
 //!   so every delta fits `i32` (wrapping and widened decoders agree);
+//! - `push_*` returns `true` exactly when a feature with non-empty geometry was written;
 //! - delta encoding never emits `LineTo(0, 0)` and command counts match parameters;
 //! - polygon winding: each polygon starts with a CW (Y-down, area > 0) exterior followed by CCW
 //!   holes;
 //! - `decode(encode(g)) == g` exactly for canonical integer lines and for valid polygons (from
-//!   `polygonize_grid`, scaled / offset to extreme coordinates) inside the window; clipped valid
-//!   polygons are a fixed point: re-encoding decoded polygons decodes to the same rings.
+//!   `CellGrid::polygonize`, scaled / offset to extreme coordinates) inside the window; clipped
+//!   valid polygons are a fixed point: re-encoding decoded polygons decodes to the same rings.
 #![no_main]
 
 use arbitrary::Arbitrary;
-use isoline::{
-    ContourGrid, ExtractLimits, MvtLayer, MvtValue, encode_lines_mvt, encode_mvt_tile,
-    encode_polygons_mvt, polygonize_grid_with_limits, shoelace_2x_i64, shoelace_2x_i128,
-};
+use isoline::mvt::{Layer, MvtError, Value, encode_tile};
+use isoline::{CellGrid, Limits, Polygon};
 use libfuzzer_sys::fuzz_target;
 
-/// Mirrors the encoder's `±(2^30 - 1)` coordinate clamp.
-const LIMIT: i64 = (1 << 30) - 1;
+/// Largest `extent + buffer` the encoder accepts (`2^30 - 1`).
+const LIMIT: u32 = (1 << 30) - 1;
 
 const EXTREMES: [i32; 12] = [
     i32::MIN,
@@ -84,9 +83,9 @@ enum Extent {
 enum Buffer {
     Default,
     Zero,
+    /// The largest buffer valid for the extent.
     Max,
-    Min,
-    Any(i32),
+    Any(u32),
 }
 
 #[derive(Arbitrary, Debug)]
@@ -95,7 +94,6 @@ struct Input {
     buffer: Buffer,
     lines: Vec<Vec<Coord>>,
     polygons: Vec<Vec<Vec<Coord>>>,
-    int_ring: Vec<Coord>,
     valid: ValidPolygons,
 }
 
@@ -129,10 +127,123 @@ impl Scale {
     }
 }
 
-fn window(extent: u32, buffer: i32) -> (i64, i64) {
-    let lo = (-i64::from(buffer)).clamp(-LIMIT, LIMIT);
-    let hi = (i64::from(extent) + i64::from(buffer)).clamp(-LIMIT, LIMIT);
-    (lo, hi)
+fn window(extent: u32, buffer: u32) -> (i64, i64) {
+    (-i64::from(buffer), i64::from(extent) + i64::from(buffer))
+}
+
+fn read_varint(bytes: &[u8], pos: &mut usize) -> u64 {
+    let mut val = 0u64;
+    for shift in (0..64).step_by(7) {
+        let b = bytes[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7F) << shift;
+        if b & 0x80 == 0 {
+            return val;
+        }
+    }
+    panic!("varint too long");
+}
+
+/// `(field, payload)` for every field of a protobuf message; varint payloads are returned as
+/// their raw bytes, fixed64 as its 8 bytes.
+fn fields(bytes: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let tag = read_varint(bytes, &mut pos);
+        let start = pos;
+        let payload = match tag & 7 {
+            0 => {
+                read_varint(bytes, &mut pos);
+                &bytes[start..pos]
+            }
+            1 => {
+                pos += 8;
+                &bytes[start..pos]
+            }
+            2 => {
+                let len = read_varint(bytes, &mut pos) as usize;
+                pos += len;
+                &bytes[pos - len..pos]
+            }
+            other => panic!("unexpected wire type {other}"),
+        };
+        out.push((tag >> 3, payload));
+    }
+    out
+}
+
+/// Geometry command streams of every feature in a single-layer tile, checking the layer's
+/// extent and each feature's type.
+fn tile_geometries(tile: &[u8], extent: u32, geom_type: u64) -> Vec<Vec<u32>> {
+    let [(3, layer)] = fields(tile)[..] else {
+        panic!("tile must hold exactly one layer");
+    };
+    let mut out = Vec::new();
+    for (field, payload) in fields(layer) {
+        match field {
+            2 => {
+                let mut geometry = Vec::new();
+                for (f, p) in fields(payload) {
+                    if f == 3 {
+                        assert_eq!(read_varint(p, &mut 0), geom_type);
+                    }
+                    if f == 4 {
+                        let mut pos = 0;
+                        while pos < p.len() {
+                            geometry.push(read_varint(p, &mut pos) as u32);
+                        }
+                    }
+                }
+                assert!(!geometry.is_empty(), "feature without geometry");
+                out.push(geometry);
+            }
+            5 => assert_eq!(read_varint(payload, &mut 0), u64::from(extent)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Encode through the public API: one layer, one feature. Returns the feature's geometry, or
+/// an empty stream if nothing survived clipping.
+fn encode_lines(lines: &[Vec<[f64; 2]>], extent: u32, buffer: u32) -> Vec<u32> {
+    let mut layer = Layer::with_extent("l", extent, buffer).unwrap();
+    let written = layer.push_lines(None, lines, []);
+    assert_eq!(written, layer.len() == 1);
+    let mut geoms = tile_geometries(&encode_tile(&[layer]).unwrap(), extent, 2);
+    assert_eq!(geoms.len(), usize::from(written));
+    geoms.pop().unwrap_or_default()
+}
+
+fn encode_polygons(polygons: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer: u32) -> Vec<u32> {
+    let polygons: Vec<Polygon> = polygons
+        .iter()
+        .filter_map(|rings| {
+            let (exterior, holes) = rings.split_first()?;
+            Some(Polygon {
+                exterior: exterior.clone(),
+                holes: holes.to_vec(),
+            })
+        })
+        .collect();
+    let mut layer = Layer::with_extent("p", extent, buffer).unwrap();
+    let written = layer.push_polygons(None, &polygons, []);
+    assert_eq!(written, layer.len() == 1);
+    let mut geoms = tile_geometries(&encode_tile(&[layer]).unwrap(), extent, 3);
+    assert_eq!(geoms.len(), usize::from(written));
+    geoms.pop().unwrap_or_default()
+}
+
+/// Signed `2 * area` (exact), `> 0` for CW rings in Y-down tile space.
+fn shoelace_2x_i128(ring: &[[i32; 2]]) -> i128 {
+    let n = ring.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1])
+        })
+        .sum()
 }
 
 fn unzigzag(u: u32) -> i32 {
@@ -256,40 +367,31 @@ fn canonical(polys: &[Vec<Vec<[i32; 2]>>]) -> Vec<Vec<Vec<[i32; 2]>>> {
     out
 }
 
-fn trapezoid_2x(ring: &[[i32; 2]]) -> i128 {
-    let n = ring.len();
-    (0..n)
-        .map(|i| {
-            let (a, b) = (ring[i], ring[(i + 1) % n]);
-            (i128::from(a[0]) - i128::from(b[0])) * (i128::from(a[1]) + i128::from(b[1]))
-        })
-        .sum()
-}
-
 fuzz_target!(|input: Input| {
     let extent = match input.extent {
         Extent::Default => 4096,
-        Extent::Max => u32::MAX,
+        Extent::Max => LIMIT,
         Extent::Any(e) => e,
     };
     let buffer = match input.buffer {
         Buffer::Default => 64,
         Buffer::Zero => 0,
-        Buffer::Max => i32::MAX,
-        Buffer::Min => i32::MIN,
+        Buffer::Max => LIMIT.saturating_sub(extent),
         Buffer::Any(b) => b,
     };
-    let win = window(extent, buffer);
-
-    // Shoelace: exact i128 accumulation, saturating i64 view.
-    let ring: Vec<[i32; 2]> = input.int_ring.iter().take(64).map(|c| c.to_i32()).collect();
-    if ring.len() >= 3 {
-        let exact = shoelace_2x_i128(&ring);
-        assert_eq!(exact, trapezoid_2x(&ring));
-        let sat = i64::try_from(exact).unwrap_or(if exact < 0 { i64::MIN } else { i64::MAX });
-        assert_eq!(shoelace_2x_i64(&ring), sat);
+    let valid_extent = extent > 0 && u64::from(extent) + u64::from(buffer) <= u64::from(LIMIT);
+    match Layer::with_extent("x", extent, buffer) {
+        Ok(layer) => {
+            assert!(valid_extent);
+            assert_eq!((layer.extent(), layer.buffer()), (extent, buffer));
+        }
+        Err(err) => {
+            assert!(!valid_extent);
+            assert_eq!(err, MvtError::InvalidExtent { extent, buffer });
+            return;
+        }
     }
-
+    let win = window(extent, buffer);
     // Arbitrary lines: structural invariants only.
     let lines: Vec<Vec<[f64; 2]>> = input
         .lines
@@ -297,35 +399,33 @@ fuzz_target!(|input: Input| {
         .take(16)
         .map(|l| l.iter().take(64).map(|c| c.to_f64()).collect())
         .collect();
-    let line_geom = encode_lines_mvt(&lines, extent, buffer);
+    let line_geom = encode_lines(&lines, extent, buffer);
     let _ = decode(&line_geom, false, win);
 
     // Canonical integer lines inside the window round-trip exactly.
     let (lo, hi) = win;
-    if lo <= hi {
-        let canon: Vec<Vec<[i32; 2]>> = input
-            .lines
-            .iter()
-            .take(16)
-            .map(|l| {
-                let mut pts: Vec<[i32; 2]> = Vec::new();
-                for c in l.iter().take(64) {
-                    let p = c.to_i32().map(|v| i64::from(v).clamp(lo, hi) as i32);
-                    if pts.last() != Some(&p) && (pts.len() < 2 || pts[pts.len() - 2] != p) {
-                        pts.push(p);
-                    }
+    let canon: Vec<Vec<[i32; 2]>> = input
+        .lines
+        .iter()
+        .take(16)
+        .map(|l| {
+            let mut pts: Vec<[i32; 2]> = Vec::new();
+            for c in l.iter().take(64) {
+                let p = c.to_i32().map(|v| i64::from(v).clamp(lo, hi) as i32);
+                if pts.last() != Some(&p) && (pts.len() < 2 || pts[pts.len() - 2] != p) {
+                    pts.push(p);
                 }
-                pts
-            })
-            .filter(|l| l.len() >= 2)
-            .collect();
-        let as_f64: Vec<Vec<[f64; 2]>> = canon
-            .iter()
-            .map(|l| l.iter().map(|p| p.map(f64::from)).collect())
-            .collect();
-        let decoded = decode(&encode_lines_mvt(&as_f64, extent, buffer), false, win);
-        assert_eq!(decoded, canon, "line round-trip mismatch");
-    }
+            }
+            pts
+        })
+        .filter(|l| l.len() >= 2)
+        .collect();
+    let as_f64: Vec<Vec<[f64; 2]>> = canon
+        .iter()
+        .map(|l| l.iter().map(|p| p.map(f64::from)).collect())
+        .collect();
+    let decoded = decode(&encode_lines(&as_f64, extent, buffer), false, win);
+    assert_eq!(decoded, canon, "line round-trip mismatch");
 
     // Valid polygons: exact round-trip inside the window, fixed point when clipped.
     let v = &input.valid;
@@ -334,25 +434,19 @@ fuzz_target!(|input: Input| {
     let values: Vec<f64> = (0..w * h)
         .map(|i| v.classes.get(i).map_or(0.0, |&c| f64::from(c % 4)))
         .collect();
-    let grid = ContourGrid {
-        width: w,
-        height: h,
-        origin_x: 0.5,
-        origin_y: 0.5,
-        step_x: 1.0,
-        step_y: 1.0,
-        values,
-    };
-    let classes = polygonize_grid_with_limits(&grid, ExtractLimits::UNLIMITED).unwrap();
+    let grid = CellGrid::new([0.0, 0.0, w as f64, h as f64], w, h, values).unwrap();
+    let classes = grid.polygonize(Limits::UNLIMITED).unwrap();
     let [ox, oy] = v.offset.to_i32().map(i64::from);
     let (sx, sy) = (v.scale_x.factor(), v.scale_y.factor());
-    let map = |p: [f64; 2]| [ox + p[0] as i64 * sx, oy + p[1] as i64 * sy];
+    // Corner `(c, r)` sits at world `(c, h - r)`; map back to Y-down corner indices first.
+    let map = |p: [f64; 2]| [ox + p[0] as i64 * sx, oy + (h as f64 - p[1]) as i64 * sy];
     for class in &classes {
         let mapped: Vec<Vec<Vec<[i64; 2]>>> = class
             .polygons
             .iter()
             .map(|poly| {
-                poly.iter()
+                std::iter::once(&poly.exterior)
+                    .chain(&poly.holes)
                     .map(|r| r.iter().map(|&p| map(p)).collect())
                     .collect()
             })
@@ -365,11 +459,7 @@ fuzz_target!(|input: Input| {
                     .collect()
             })
             .collect();
-        let first = group(decode(
-            &encode_polygons_mvt(&as_f64, extent, buffer),
-            true,
-            win,
-        ));
+        let first = group(decode(&encode_polygons(&as_f64, extent, buffer), true, win));
         let in_window = mapped
             .iter()
             .flatten()
@@ -396,7 +486,7 @@ fuzz_target!(|input: Input| {
             );
         }
         let again = group(decode(
-            &encode_polygons_mvt(&to_f64_polys(&first), extent, buffer),
+            &encode_polygons(&to_f64_polys(&first), extent, buffer),
             true,
             win,
         ));
@@ -419,20 +509,28 @@ fuzz_target!(|input: Input| {
                 .collect()
         })
         .collect();
-    let _ = group(decode(
-        &encode_polygons_mvt(&polys, extent, buffer),
-        true,
-        win,
-    ));
+    let _ = group(decode(&encode_polygons(&polys, extent, buffer), true, win));
 
-    // Whole-tile path must not panic.
-    let mut layer = MvtLayer::new("fuzz", extent);
-    layer.add_lines_clipped(
-        Some(1),
-        &lines,
-        buffer,
-        &[("k", MvtValue::Double(f64::NAN))],
+    // Whole-tile path with properties must not panic.
+    let mut layer = Layer::with_extent("fuzz", extent, buffer).unwrap();
+    layer.push_lines(Some(1), &lines, [("k", Value::Double(f64::NAN))]);
+    let polys: Vec<Polygon> = polys
+        .into_iter()
+        .filter_map(|mut rings| {
+            if rings.is_empty() {
+                return None;
+            }
+            let exterior = rings.remove(0);
+            Some(Polygon {
+                exterior,
+                holes: rings,
+            })
+        })
+        .collect();
+    layer.push_polygons(
+        None,
+        &polys,
+        [("k", Value::Sint(i64::MIN)), ("k", Value::from("x"))],
     );
-    layer.add_polygons_clipped(None, &polys, buffer, &[("k", MvtValue::Sint(i64::MIN))]);
-    let _ = encode_mvt_tile(&[layer]);
+    let _ = encode_tile(&[layer]).unwrap();
 });

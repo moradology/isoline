@@ -4,7 +4,9 @@
 //! and nodata masks, tiny and larger grids, and small vertex / edge caps.
 //!
 //! Invariants:
-//! - no panic; unlimited extraction of a well-formed grid always succeeds;
+//! - no panic; unlimited extraction of a well-formed grid with finite (and, for isobands,
+//!   strictly increasing) levels always succeeds, and invalid levels fail with the exact
+//!   `NonFiniteLevel` / `UnsortedBreaks` index before any limit is charged;
 //! - caps are honored: a capped `Ok` equals the unlimited result and fits the vertex cap, and a
 //!   capped `Err` is only returned when a cap is genuinely exceeded;
 //! - every polygon ring is closed and simple, exteriors and holes have opposite (consistent)
@@ -15,10 +17,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use isoline::{
-    ContourGrid, ExtractLimits, march_contours_with_limits, march_isobands_with_limits,
-    polygonize_grid_with_limits, shoelace_2x_f64,
-};
+use isoline::{CellGrid, ClassPolygons, Contour, Error, Isoband, Limits, NodeGrid, Polygon};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_SIDE: usize = 24;
@@ -53,8 +52,9 @@ struct Input {
     levels: Vec<i8>,
     /// Extra arbitrary level bit patterns (`NaN`, `±inf`, huge).
     raw_levels: Vec<u64>,
-    max_vertices: u16,
-    max_edges: u16,
+    /// `None` leaves the cap unlimited.
+    max_vertices: Option<u16>,
+    max_edges: Option<u16>,
 }
 
 fn half(v: i8) -> f64 {
@@ -109,28 +109,53 @@ fn build_values(input: &Input, w: usize, h: usize) -> (Vec<f64>, bool) {
     (vals, bounded)
 }
 
-fn grid(width: usize, height: usize, origin: f64, values: Vec<f64>) -> ContourGrid {
-    // Y-down unit grid so world coordinates equal grid coordinates exactly.
-    ContourGrid {
-        width,
-        height,
-        origin_x: origin,
-        origin_y: origin,
-        step_x: 1.0,
-        step_y: 1.0,
-        values,
-    }
+/// Signed `2 * area` of an open ring; `> 0` is CW in Y-down coordinates.
+///
+/// Summed relative to `ring[0]` so the rounding error scales with the ring's extent rather
+/// than its distance from the origin.
+fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
+    let [x0, y0] = ring[0];
+    let n = ring.len();
+    (0..n)
+        .map(|i| {
+            let ([a, b], [c, d]) = (ring[i], ring[(i + 1) % n]);
+            (a - x0) * (d - y0) - (c - x0) * (b - y0)
+        })
+        .sum()
 }
 
-fn limits(input: &Input) -> ExtractLimits {
-    ExtractLimits {
-        max_vertices: usize::from(input.max_vertices),
-        max_edges: usize::from(input.max_edges),
-    }
+/// Map north-up world coordinates (`y = top - row`) back to Y-down grid coordinates, so
+/// world coordinates equal grid coordinates exactly.
+fn flip(ring: &[[f64; 2]], top: f64) -> Vec<[f64; 2]> {
+    ring.iter().map(|&[x, y]| [x, top - y]).collect()
+}
+
+fn flip_polygon(poly: &Polygon, top: f64) -> Vec<Vec<[f64; 2]>> {
+    std::iter::once(&poly.exterior)
+        .chain(&poly.holes)
+        .map(|r| flip(r, top))
+        .collect()
+}
+
+/// Unit lattice: node `(c, r)` sits at world `(c, h - 1 - r)`.
+fn node_grid(width: usize, height: usize, values: &[f64]) -> NodeGrid<'_> {
+    let bbox = [0.0, 0.0, (width - 1) as f64, (height - 1) as f64];
+    NodeGrid::vertices(bbox, width, height, values).expect("valid unit node grid")
+}
+
+/// Unit pixels: corner `(c, r)` sits at world `(c, h - r)`.
+fn cell_grid(width: usize, height: usize, values: &[f64]) -> CellGrid<'_> {
+    let bbox = [0.0, 0.0, width as f64, height as f64];
+    CellGrid::new(bbox, width, height, values).expect("valid unit cell grid")
+}
+
+fn limits(input: &Input) -> Limits {
+    let cap = |c: Option<u16>| c.map_or(usize::MAX, usize::from);
+    Limits::vertices(cap(input.max_vertices)).with_max_edges(cap(input.max_edges))
 }
 
 fn exceeds(count: usize, cap: usize) -> bool {
-    cap != 0 && count > cap
+    count > cap
 }
 
 /// Even-odd ray cast; callers only query points that cannot lie on a ring edge.
@@ -159,8 +184,9 @@ fn class_of(v: f64) -> Option<i64> {
 }
 
 fn check_polygonize(input: &Input, w: usize, h: usize, vals: &[f64]) {
-    let g = grid(w, h, 0.5, vals.to_vec());
-    let full = polygonize_grid_with_limits(&g, ExtractLimits::UNLIMITED)
+    let g = cell_grid(w, h, vals);
+    let full: Vec<ClassPolygons> = g
+        .polygonize(Limits::UNLIMITED)
         .expect("unlimited polygonize must succeed");
 
     let classes: Vec<Option<i64>> = vals.iter().map(|&v| class_of(v)).collect();
@@ -192,14 +218,15 @@ fn check_polygonize(input: &Input, w: usize, h: usize, vals: &[f64]) {
     let mut prev_value = None;
     for (ci, class) in full.iter().enumerate() {
         assert!(
-            prev_value < Some(class.value),
+            prev_value < Some(class.class),
             "classes must be sorted and unique"
         );
-        prev_value = Some(class.value);
+        prev_value = Some(class.class);
         assert!(!class.polygons.is_empty());
         for (pi, poly) in class.polygons.iter().enumerate() {
-            let (ext, holes) = poly.split_first().expect("polygon without exterior");
-            for (ri, ring) in poly.iter().enumerate() {
+            let rings = flip_polygon(poly, h as f64);
+            let (ext, holes) = rings.split_first().expect("polygon without exterior");
+            for (ri, ring) in rings.iter().enumerate() {
                 check_ring_closed(ring);
                 out_vertices += ring.len();
                 for p in ring {
@@ -246,7 +273,7 @@ fn check_polygonize(input: &Input, w: usize, h: usize, vals: &[f64]) {
     for i in 0..w * h {
         match (classes[i], owner[i]) {
             (None, None) => {}
-            (Some(k), Some((ci, _))) => assert_eq!(full[ci].value, k, "pixel {i} wrong class"),
+            (Some(k), Some((ci, _))) => assert_eq!(full[ci].class, k, "pixel {i} wrong class"),
             other => panic!("pixel {i} coverage mismatch: {other:?}"),
         }
     }
@@ -297,37 +324,46 @@ fn check_polygonize(input: &Input, w: usize, h: usize, vals: &[f64]) {
     );
 
     let lim = limits(input);
-    match polygonize_grid_with_limits(&g, lim) {
+    match g.polygonize(lim) {
         Ok(capped) => {
             assert_eq!(capped, full);
-            assert!(!exceeds(out_vertices, lim.max_vertices));
-            assert!(!exceeds(boundary_edges, lim.max_edges));
+            assert!(!exceeds(out_vertices, lim.max_vertices()));
+            assert!(!exceeds(boundary_edges, lim.max_edges()));
         }
-        Err(_) => assert!(
-            exceeds(out_vertices, lim.max_vertices) || exceeds(boundary_edges, lim.max_edges),
+        Err(Error::LimitExceeded { .. }) => assert!(
+            exceeds(out_vertices, lim.max_vertices()) || exceeds(boundary_edges, lim.max_edges()),
             "capped polygonize failed without exceeding a cap"
         ),
+        Err(other) => panic!("unexpected polygonize error: {other}"),
     }
 }
 
 fn check_contours(input: &Input, w: usize, h: usize, vals: &[f64], levels: &[f64]) {
-    let g = grid(w, h, 0.0, vals.to_vec());
-    let full = march_contours_with_limits(&g, levels, ExtractLimits::UNLIMITED)
+    let g = node_grid(w, h, vals);
+    let top = (h - 1) as f64;
+    let lim = limits(input);
+    if let Some(index) = levels.iter().position(|z| !z.is_finite()) {
+        let err = Err(Error::NonFiniteLevel { index });
+        assert_eq!(g.contours(levels, Limits::UNLIMITED), err);
+        assert_eq!(g.contours(levels, lim), err);
+        return;
+    }
+    let full: Vec<Contour> = g
+        .contours(levels, Limits::UNLIMITED)
         .expect("unlimited contours must succeed");
-    let finite: Vec<f64> = levels.iter().copied().filter(|z| z.is_finite()).collect();
     let mut out_vertices = 0;
     // Output segments are a lower bound on the segments charged to the edge budget (chaining
     // and de-duplication only ever merge or drop segments).
     let mut out_edges = 0;
     let mut li = 0;
-    for level in &full {
-        // Output levels are a subsequence of the finite requested levels, in order.
-        while finite[li].to_bits() != level.elevation.to_bits() {
+    for contour in &full {
+        // Output levels are a subsequence of the requested levels, in order.
+        while levels[li].to_bits() != contour.level.to_bits() {
             li += 1;
         }
         li += 1;
-        assert!(!level.lines.is_empty());
-        for line in &level.lines {
+        assert!(!contour.lines.is_empty());
+        for line in &contour.lines {
             out_vertices += line.len();
             out_edges += line.len() - 1;
             assert!(line.len() >= 2);
@@ -335,52 +371,67 @@ fn check_contours(input: &Input, w: usize, h: usize, vals: &[f64], levels: &[f64
                 line.windows(2).all(|s| s[0] != s[1]),
                 "consecutive duplicate"
             );
-            for p in line {
+            for p in flip(line, top) {
                 assert!(p[0].is_finite() && p[1].is_finite());
                 assert!(
                     (0.0..=(w - 1) as f64).contains(&p[0]),
                     "x out of grid: {p:?}"
                 );
-                assert!(
-                    (0.0..=(h - 1) as f64).contains(&p[1]),
-                    "y out of grid: {p:?}"
-                );
+                assert!((0.0..=top).contains(&p[1]), "y out of grid: {p:?}");
             }
         }
     }
-    let lim = limits(input);
-    if let Ok(capped) = march_contours_with_limits(&g, levels, lim) {
-        assert_eq!(capped, full);
-        assert!(!exceeds(out_vertices, lim.max_vertices));
-        assert!(!exceeds(out_edges, lim.max_edges), "edge cap ignored");
+    match g.contours(levels, lim) {
+        Ok(capped) => {
+            assert_eq!(capped, full);
+            assert!(!exceeds(out_vertices, lim.max_vertices()));
+            assert!(!exceeds(out_edges, lim.max_edges()), "edge cap ignored");
+        }
+        Err(Error::LimitExceeded { .. }) => {}
+        Err(other) => panic!("unexpected contour error: {other}"),
     }
 }
 
+/// The validation error `isobands` must report for `breaks`, if any.
+fn break_error(breaks: &[f64]) -> Option<Error> {
+    if let Some(index) = breaks.iter().position(|z| !z.is_finite()) {
+        return Some(Error::NonFiniteLevel { index });
+    }
+    let index = breaks.windows(2).position(|p| p[0] >= p[1])?;
+    Some(Error::UnsortedBreaks { index: index + 1 })
+}
+
 fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64], bounded: bool) {
-    let g = grid(w, h, 0.0, vals.to_vec());
-    let full = march_isobands_with_limits(&g, breaks, ExtractLimits::UNLIMITED)
+    let g = node_grid(w, h, vals);
+    let top = (h - 1) as f64;
+    let full: Vec<Isoband> = g
+        .isobands(breaks, Limits::UNLIMITED)
         .expect("unlimited isobands must succeed");
     let mut out_vertices = 0;
     let mut out_edges = 0;
     let mut total_area = 0.0;
     for band in &full {
-        assert!(band.min_elevation < band.max_elevation);
+        assert!(band.lower < band.upper);
         for poly in &band.polygons {
-            let (ext, holes) = poly.split_first().expect("polygon without exterior");
+            // Orientation is checked on the world rings themselves (north-up, so exteriors
+            // are CW: negative area); flipping would add rounding of its own.
+            let world = std::iter::once(&poly.exterior).chain(&poly.holes);
             let mut area = 0.0;
-            for (ri, ring) in poly.iter().enumerate() {
+            for (ri, ring) in world.enumerate() {
                 check_ring_closed(ring);
                 out_vertices += ring.len();
                 out_edges += ring.len() - 1;
-                let a = 0.5 * shoelace_2x_f64(&ring[..ring.len() - 1]);
+                let a = -0.5 * shoelace_2x_f64(&ring[..ring.len() - 1]);
                 if ri == 0 {
-                    assert!(a > 0.0, "isoband exterior must be CW in Y-down");
+                    assert!(a > 0.0, "isoband exterior must be CW in Y-up world space");
                 } else {
-                    assert!(a < 0.0, "isoband hole must be CCW in Y-down");
+                    assert!(a < 0.0, "isoband hole must be CCW in Y-up world space");
                 }
                 area += a;
             }
-            let ext_area = 0.5 * shoelace_2x_f64(&ext[..ext.len() - 1]);
+            let rings = flip_polygon(poly, top);
+            let (ext, holes) = rings.split_first().expect("polygon without exterior");
+            let ext_area = -0.5 * shoelace_2x_f64(&poly.exterior[..poly.exterior.len() - 1]);
             assert!(
                 area > -1e-9 * ext_area.max(1.0),
                 "holes exceed exterior area"
@@ -414,10 +465,14 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
         );
     }
     let lim = limits(input);
-    if let Ok(capped) = march_isobands_with_limits(&g, breaks, lim) {
-        assert_eq!(capped, full);
-        assert!(!exceeds(out_vertices, lim.max_vertices));
-        assert!(!exceeds(out_edges, lim.max_edges), "edge cap ignored");
+    match g.isobands(breaks, lim) {
+        Ok(capped) => {
+            assert_eq!(capped, full);
+            assert!(!exceeds(out_vertices, lim.max_vertices()));
+            assert!(!exceeds(out_edges, lim.max_edges()), "edge cap ignored");
+        }
+        Err(Error::LimitExceeded { .. }) => {}
+        Err(other) => panic!("unexpected isoband error: {other}"),
     }
 }
 
@@ -446,17 +501,26 @@ fuzz_target!(|input: Input| {
     let mut levels: Vec<f64> = input.levels.iter().take(8).map(|&l| half(l)).collect();
     levels.extend(input.raw_levels.iter().take(2).map(|&b| f64::from_bits(b)));
     check_contours(&input, w, h, &vals, &levels);
+    let finite: Vec<f64> = levels.iter().copied().filter(|z| z.is_finite()).collect();
+    if finite.len() < levels.len() {
+        check_contours(&input, w, h, &vals, &finite);
+    }
 
-    // Breaks spanning every finite value so band areas must sum to the valid-cell area.
+    // Raw (unsorted, possibly non-finite) breaks fail validation with the exact index.
+    let raw = node_grid(w, h, &vals).isobands(&levels, limits(&input));
+    match break_error(&levels) {
+        Some(err) => assert_eq!(raw, Err(err)),
+        None => assert!(matches!(raw, Ok(_) | Err(Error::LimitExceeded { .. }))),
+    }
+
+    // Sorted finite breaks; bounded patterns also get breaks spanning every value, so band
+    // areas must sum to the valid-cell area.
     let mut breaks: Vec<f64> = levels.iter().copied().filter(|v| v.is_finite()).collect();
-    let span = bounded;
-    if span {
+    if bounded {
         // Bounded patterns stay within [-64, 255).
         breaks.extend([-1000.0, 1000.0]);
-        breaks.sort_by(f64::total_cmp);
-        breaks.dedup();
     }
-    check_isobands(&input, w, h, &vals, &breaks, span);
-    // Also exercise raw (unsorted, possibly non-finite) breaks for panics.
-    let _ = march_isobands_with_limits(&grid(w, h, 0.0, vals), &levels, limits(&input));
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    check_isobands(&input, w, h, &vals, &breaks, bounded);
 });
