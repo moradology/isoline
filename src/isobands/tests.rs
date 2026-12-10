@@ -4,7 +4,9 @@ use crate::{NodeGrid, Resource};
 #[test]
 fn plateau_belongs_to_the_band_starting_at_its_value() {
     let cell = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![1.0; 4]).unwrap();
-    let bands = cell.isobands(&[0.0, 1.0, 2.0], Limits::UNLIMITED).unwrap();
+    let bands = cell
+        .isobands_with_limits(&[0.0, 1.0, 2.0], Limits::UNLIMITED)
+        .unwrap();
     assert_eq!(bands.len(), 1);
     assert_eq!((bands[0].lower, bands[0].upper), (1.0, 2.0));
     assert_eq!(shoelace_2x_f64(&bands[0].polygons[0].exterior).abs(), 2.0);
@@ -23,7 +25,9 @@ fn analytical_gaussian_hill_isobands_conserve_domain_area_and_nest_donuts() {
     }
     let grid = NodeGrid::vertices([-1.0, -1.0, 1.0, 1.0], n, n, vals).unwrap();
     let breaks = [0.0, 20.0, 40.0, 60.0, 80.0, 120.0];
-    let bands = grid.isobands(&breaks, Limits::vertices(500_000)).unwrap();
+    let bands = grid
+        .isobands_with_limits(&breaks, Limits::vertices(500_000))
+        .unwrap();
     assert_eq!(bands.len(), 5);
 
     // Bands [20,40), [40,60), [60,80) are donuts -> 1 exterior + 1 hole!
@@ -66,7 +70,9 @@ fn saddle_and_double_saddle_isobands_conserve_area_with_zero_gaps() {
     // Explicit 2x2 saddle: TL=0, TR=10, BR=0, BL=10 -> center=5.0
     let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 10.0, 10.0, 0.0]).unwrap();
     let breaks = [-1.0, 3.0, 7.0, 11.0];
-    let bands = grid.isobands(&breaks, Limits::vertices(10_000)).unwrap();
+    let bands = grid
+        .isobands_with_limits(&breaks, Limits::vertices(10_000))
+        .unwrap();
     assert_eq!(bands.len(), 3);
     // Middle band [3, 7) spans the double saddle cleanly into 1 octagon.
     assert_eq!(bands[1].polygons.len(), 1);
@@ -91,14 +97,14 @@ fn checkerboard_isobands_fail_during_segment_collection() {
     let vals: Vec<f64> = (0..n * n).map(|i| ((i / n + i % n) % 2) as f64).collect();
     let grid = NodeGrid::vertices([0.0, 0.0, n as f64, n as f64], n, n, vals).unwrap();
     assert_eq!(
-        grid.isobands(&[0.5, 2.0], Limits::UNLIMITED.with_max_edges(1_000)),
+        grid.isobands_with_limits(&[0.5, 2.0], Limits::UNLIMITED.with_max_edges(1_000)),
         Err(Error::LimitExceeded {
             resource: Resource::Edges,
             limit: 1_000
         })
     );
     assert_eq!(
-        grid.isobands(&[0.5, 2.0], Limits::vertices(1_000)),
+        grid.isobands_with_limits(&[0.5, 2.0], Limits::vertices(1_000)),
         Err(Error::LimitExceeded {
             resource: Resource::Vertices,
             limit: 1_000
@@ -109,7 +115,7 @@ fn checkerboard_isobands_fail_during_segment_collection() {
 #[test]
 fn breaks_must_be_finite_and_strictly_increasing() {
     let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 1.0, 2.0, 3.0]).unwrap();
-    let run = |breaks: &[f64]| grid.isobands(breaks, Limits::UNLIMITED);
+    let run = |breaks: &[f64]| grid.isobands_with_limits(breaks, Limits::UNLIMITED);
     assert_eq!(
         run(&[0.0, f64::NAN]),
         Err(Error::NonFiniteLevel { index: 1 })
@@ -142,7 +148,9 @@ fn exteriors_are_clockwise_and_holes_counter_clockwise_in_world_space() {
         0.0, 0.0, 0.0, 0.0, 0.0, //
     ];
     let grid = NodeGrid::vertices([0.0, 0.0, 4.0, 4.0], 5, 5, vals).unwrap();
-    let bands = grid.isobands(&[0.5, 2.0], Limits::UNLIMITED).unwrap();
+    let bands = grid
+        .isobands_with_limits(&[0.5, 2.0], Limits::UNLIMITED)
+        .unwrap();
     let poly = &bands[0].polygons[0];
     assert_eq!(poly.holes.len(), 1);
     assert!(
@@ -173,7 +181,9 @@ fn collapsed_band_nests_each_hole_in_its_coincident_exterior() {
         f64::from_bits(531_424_751_801_860_096),
     ];
     let grid = NodeGrid::vertices([0.0, 0.0, 7.0, 7.0], n, n, vals).unwrap();
-    let bands = grid.isobands(&breaks, Limits::UNLIMITED).unwrap();
+    let bands = grid
+        .isobands_with_limits(&breaks, Limits::UNLIMITED)
+        .unwrap();
     let thin = &bands[1];
     assert!(!thin.polygons.is_empty());
     for poly in &thin.polygons {
@@ -194,7 +204,7 @@ fn band_narrower_than_coordinate_resolution_yields_no_noise_polygons() {
     let vals: Vec<f64> = (0..n * n).map(|i| cells[i % cells.len()]).collect();
     let grid = NodeGrid::vertices([0.0, 0.0, 19.0, 19.0], n, n, vals).unwrap();
     let bands = grid
-        .isobands(&[-23.0, 0.0, f64::from_bits(2562)], Limits::UNLIMITED)
+        .isobands_with_limits(&[-23.0, 0.0, f64::from_bits(2562)], Limits::UNLIMITED)
         .unwrap();
     assert_eq!(bands.len(), 1);
     assert_eq!((bands[0].lower, bands[0].upper), (-23.0, 0.0));
@@ -215,7 +225,9 @@ fn hair_thin_annulus_nests_its_hole_despite_near_coincident_boundaries() {
         f64::from_bits(254_396_807_995),
         1000.0,
     ];
-    let bands = grid.isobands(&breaks, Limits::UNLIMITED).unwrap();
+    let bands = grid
+        .isobands_with_limits(&breaks, Limits::UNLIMITED)
+        .unwrap();
     let total: f64 = bands
         .iter()
         .flat_map(|b| &b.polygons)
@@ -241,7 +253,7 @@ fn rings_that_collapse_in_world_coordinates_are_not_emitted() {
     let grid = NodeGrid::vertices([0.0, 0.0, 8.0, 5.0], w, h, vals).unwrap();
     let tiny = f64::from_bits(3_098_544_980_684_046_336);
     let bands = grid
-        .isobands(&[-1000.0, tiny, 1000.0], Limits::UNLIMITED)
+        .isobands_with_limits(&[-1000.0, tiny, 1000.0], Limits::UNLIMITED)
         .unwrap();
     for poly in bands.iter().flat_map(|b| &b.polygons) {
         assert!(shoelace_2x_f64(&poly.exterior) < 0.0, "{poly:?}");
@@ -255,7 +267,9 @@ fn rings_that_collapse_in_world_coordinates_are_not_emitted() {
 fn translated_grid_keeps_its_isoband() {
     let off = (1u64 << 50) as f64;
     let grid = NodeGrid::vertices([off, 0.0, off + 1.0, 1.0], 2, 2, vec![0.5; 4]).unwrap();
-    let bands = grid.isobands(&[0.0, 1.0], Limits::UNLIMITED).unwrap();
+    let bands = grid
+        .isobands_with_limits(&[0.0, 1.0], Limits::UNLIMITED)
+        .unwrap();
     assert_eq!(bands.len(), 1);
     assert_eq!(bands[0].polygons.len(), 1);
     assert_eq!(shoelace_2x_f64(&bands[0].polygons[0].exterior).abs(), 2.0);
@@ -265,7 +279,9 @@ fn translated_grid_keeps_its_isoband() {
 fn empty_output_does_not_reserve_per_break_pair() {
     let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0; 4]).unwrap();
     let breaks: Vec<f64> = (1..=1_000_000).map(f64::from).collect();
-    let out = grid.isobands(&breaks, Limits::vertices(0)).unwrap();
+    let out = grid
+        .isobands_with_limits(&breaks, Limits::vertices(0))
+        .unwrap();
     assert!(out.is_empty());
     assert_eq!(out.capacity(), 0);
 }

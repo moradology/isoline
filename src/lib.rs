@@ -19,7 +19,7 @@ mod polygonize;
 mod varint;
 
 pub use error::{Error, Resource};
-pub use grid::{CellGrid, GridError, NodeGrid};
+pub use grid::{Bbox, CellGrid, GridError, GridValues, NodeGrid, Scalar};
 pub use limits::Limits;
 
 /// Isolines extracted at a single level by [`NodeGrid::contours`].

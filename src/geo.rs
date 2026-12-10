@@ -76,19 +76,23 @@ mod tests {
     fn conversions_preserve_rings_and_holes() {
         // 3x3 ring of 1s around a 0 hole.
         let vals = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-        let grid = CellGrid::new([0.0, 0.0, 3.0, 3.0], 3, 3, &vals[..]).unwrap();
-        let classes = grid.polygonize(Limits::UNLIMITED).unwrap();
+        let grid = CellGrid::new([0.0, 0.0, 3.0, 3.0], 3, 3, &vals).unwrap();
+        let classes = grid.polygonize_with_limits(Limits::UNLIMITED).unwrap();
         let one = classes.iter().find(|c| c.class == 1).unwrap();
         let mp = MultiPolygon::from(one);
         assert_eq!(mp.0.len(), 1);
         assert_eq!(mp.0[0].interiors().len(), 1);
         assert!(mp.0[0].exterior().is_closed());
 
-        let grid = NodeGrid::vertices([0.0, 0.0, 2.0, 2.0], 3, 3, &vals[..]).unwrap();
-        let contour = &grid.contours(&[0.5], Limits::UNLIMITED).unwrap()[0];
+        let grid = NodeGrid::vertices([0.0, 0.0, 2.0, 2.0], 3, 3, &vals).unwrap();
+        let contour = &grid
+            .contours_with_limits(&[0.5], Limits::UNLIMITED)
+            .unwrap()[0];
         let mls = MultiLineString::from(contour);
         assert_eq!(mls.0.len(), contour.lines.len());
-        let band = &grid.isobands(&[0.5, 2.0], Limits::UNLIMITED).unwrap()[0];
+        let band = &grid
+            .isobands_with_limits(&[0.5, 2.0], Limits::UNLIMITED)
+            .unwrap()[0];
         assert_eq!(MultiPolygon::from(band).0.len(), band.polygons.len());
     }
 }

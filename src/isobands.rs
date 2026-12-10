@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::contours::{CellEdge, EdgeAxis, EdgeKey, interp_edge, level_segments};
 use crate::error::check_finite;
 use crate::geom::shoelace_2x_f64;
-use crate::grid::Raster;
+use crate::grid::{Raster, Scalar};
 use crate::limits::Budget;
 use crate::{Error, Isoband, Limits, Polygon};
 
@@ -47,8 +47,8 @@ struct DirSeg {
 /// Directed band-boundary segments are charged against the edge budget (and, since every
 /// segment becomes at least one output vertex, against the vertex cap) as they are
 /// collected, so noisy grids fail before the full segment graph is materialized.
-pub(crate) fn march(
-    grid: &Raster<'_>,
+pub(crate) fn march<T: Scalar>(
+    grid: &Raster<'_, T>,
     breaks: &[f64],
     limits: Limits,
 ) -> Result<Vec<Isoband>, Error> {
@@ -70,10 +70,10 @@ pub(crate) fn march(
         let row0 = &grid.values[r * w..(r + 1) * w];
         let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
         for c in 0..cell_cols {
-            cell_valid[r * cell_cols + c] = row0[c].is_finite()
-                && row0[c + 1].is_finite()
-                && row1[c + 1].is_finite()
-                && row1[c].is_finite();
+            cell_valid[r * cell_cols + c] = row0[c].to_f64().is_finite()
+                && row0[c + 1].to_f64().is_finite()
+                && row1[c + 1].to_f64().is_finite()
+                && row1[c].to_f64().is_finite();
         }
     }
 
@@ -194,10 +194,10 @@ pub(crate) fn march(
                 if !cell_valid[r * cell_cols + c] {
                     continue;
                 }
-                let tl = row0[c];
-                let tr = row0[c + 1];
-                let br = row1[c + 1];
-                let bl = row1[c];
+                let tl = row0[c].to_f64();
+                let tr = row0[c + 1].to_f64();
+                let br = row1[c + 1].to_f64();
+                let bl = row1[c].to_f64();
 
                 let corners = [tl, tr, br, bl];
                 let above_lo = corners.map(|v| v >= lo);

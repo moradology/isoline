@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::error::check_finite;
-use crate::grid::Raster;
+use crate::grid::{Raster, Scalar};
 use crate::limits::Budget;
 use crate::{Contour, Error, Limits};
 
@@ -116,8 +116,8 @@ struct Segment {
 /// Segments are charged against the edge budget (and, since every segment becomes at least
 /// one output vertex, against the vertex cap) as they are collected, so noisy grids fail
 /// before the full segment graph is materialized.
-pub(crate) fn march(
-    grid: &Raster<'_>,
+pub(crate) fn march<T: Scalar>(
+    grid: &Raster<'_, T>,
     levels: &[f64],
     limits: Limits,
 ) -> Result<Vec<Contour>, Error> {
@@ -191,10 +191,10 @@ pub(crate) fn march(
             let row0 = &grid.values[r * w..(r + 1) * w];
             let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
             for c in 0..w - 1 {
-                let tl = row0[c];
-                let tr = row0[c + 1];
-                let br = row1[c + 1];
-                let bl = row1[c];
+                let tl = row0[c].to_f64();
+                let tr = row0[c + 1].to_f64();
+                let br = row1[c + 1].to_f64();
+                let bl = row1[c].to_f64();
                 // Skip quads touching nodata / non-finite cells so lines terminate cleanly at voids.
                 if !(tl.is_finite() && tr.is_finite() && br.is_finite() && bl.is_finite()) {
                     continue;

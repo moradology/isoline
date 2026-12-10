@@ -312,8 +312,8 @@ fn polygonize_to_mvt_roundtrip_recovers_exact_cells_holes_and_nested_islands() {
           n, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,   n,
           n,   n,   n,   n,   n,   n,   n,   n,
     ];
-    let grid = CellGrid::new([0.0, 0.0, 8.0, 8.0], 8, 8, &grid_vals[..]).unwrap();
-    let classes = grid.polygonize(Limits::UNLIMITED).unwrap();
+    let grid = CellGrid::new([0.0, 0.0, 8.0, 8.0], 8, 8, &grid_vals).unwrap();
+    let classes = grid.polygonize_with_limits(Limits::UNLIMITED).unwrap();
     assert_eq!(classes.len(), 3, "expected 3 discrete classes (1, 2, 3)");
 
     // Map polygonized world coords [0..8] (north-up y=8..0) to MVT Y-down [0..8].

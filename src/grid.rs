@@ -5,6 +5,234 @@ use std::borrow::Cow;
 
 use crate::{ClassPolygons, Contour, Error, Isoband, Limits};
 
+mod private {
+    pub trait Sealed {}
+}
+
+/// Scalar sample type supported by [`NodeGrid`] and [`CellGrid`] (`f64` or `f32`).
+///
+/// Sealed so extractors can convert `f32` grids on the fly during traversal without
+/// allocating an intermediate `Vec<f64>`.
+pub trait Scalar: Copy + private::Sealed {
+    /// Widen this sample to `f64` for extraction.
+    fn to_f64(self) -> f64;
+}
+
+impl private::Sealed for f64 {}
+impl Scalar for f64 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+
+impl private::Sealed for f32 {}
+impl Scalar for f32 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+/// Backing storage accepted by [`NodeGrid`] and [`CellGrid`] constructors.
+///
+/// Implemented for borrowed (`&[T]`, `&Vec<T>`, `&[T; N]`, `&Box<[T]>`, `&Cow<[T]>`,
+/// `&mut [T]`, `&mut Vec<T>`) and owned (`Vec<T>`, `Box<[T]>`, `Cow<[T]>`, `[T; N]`) buffers
+/// so callers never need `&values[..]` ceremony or unnecessary copies.
+pub trait GridValues<'a, T: Scalar>: private::Sealed {
+    /// Convert into borrowed or owned slice storage.
+    fn into_cow(self) -> Cow<'a, [T]>;
+}
+
+impl<'a, T: Scalar> private::Sealed for &'a [T] {}
+impl<'a, T: Scalar> GridValues<'a, T> for &'a [T] {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl<'a, T: Scalar> private::Sealed for &'a mut [T] {}
+impl<'a, T: Scalar> GridValues<'a, T> for &'a mut [T] {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl<'a, T: Scalar> private::Sealed for &'a Vec<T> {}
+impl<'a, T: Scalar> GridValues<'a, T> for &'a Vec<T> {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Borrowed(self.as_slice())
+    }
+}
+
+impl<'a, T: Scalar> private::Sealed for &'a mut Vec<T> {}
+impl<'a, T: Scalar> GridValues<'a, T> for &'a mut Vec<T> {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Borrowed(self.as_slice())
+    }
+}
+
+impl<T: Scalar> private::Sealed for Vec<T> {}
+impl<'a, T: Scalar> GridValues<'a, T> for Vec<T> {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Owned(self)
+    }
+}
+
+impl<T: Scalar> private::Sealed for Box<[T]> {}
+impl<'a, T: Scalar> GridValues<'a, T> for Box<[T]> {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Owned(self.into_vec())
+    }
+}
+
+impl<'a, T: Scalar> private::Sealed for &'a Box<[T]> {}
+impl<'a, T: Scalar> GridValues<'a, T> for &'a Box<[T]> {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Borrowed(self.as_ref())
+    }
+}
+
+impl<'a, T: Scalar> private::Sealed for Cow<'a, [T]> {}
+impl<'a, T: Scalar> GridValues<'a, T> for Cow<'a, [T]> {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        self
+    }
+}
+
+impl<'a, 'b, T: Scalar> private::Sealed for &'a Cow<'b, [T]> {}
+impl<'a, 'b, T: Scalar> GridValues<'a, T> for &'a Cow<'b, [T]> {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Borrowed(self.as_ref())
+    }
+}
+
+impl<'a, T: Scalar, const N: usize> private::Sealed for &'a [T; N] {}
+impl<'a, T: Scalar, const N: usize> GridValues<'a, T> for &'a [T; N] {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Borrowed(self.as_slice())
+    }
+}
+
+impl<T: Scalar, const N: usize> private::Sealed for [T; N] {}
+impl<'a, T: Scalar, const N: usize> GridValues<'a, T> for [T; N] {
+    #[inline]
+    fn into_cow(self) -> Cow<'a, [T]> {
+        Cow::Owned(self.to_vec())
+    }
+}
+
+/// Axis-aligned bounding box `[min_x, min_y, max_x, max_y]` in world coordinates.
+///
+/// Implements `From<[f64; 4]>` and `Into<[f64; 4]>`, so callers may pass either a named
+/// `Bbox { min_x, min_y, max_x, max_y }` or a positional `[min_x, min_y, max_x, max_y]`
+/// array wherever a bounding box is expected.
+///
+/// ```
+/// use isoline::Bbox;
+///
+/// let a = Bbox::new(-10.0, 20.0, 30.0, 50.0);
+/// let b: Bbox = [-10.0, 20.0, 30.0, 50.0].into();
+/// assert_eq!(a, b);
+/// assert_eq!(a, [-10.0, 20.0, 30.0, 50.0]);
+/// assert_eq!((a.width(), a.height()), (40.0, 30.0));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bbox {
+    /// Western / minimum X coordinate.
+    pub min_x: f64,
+    /// Southern / minimum Y coordinate.
+    pub min_y: f64,
+    /// Eastern / maximum X coordinate.
+    pub max_x: f64,
+    /// Northern / maximum Y coordinate.
+    pub max_y: f64,
+}
+
+impl Bbox {
+    /// Construct a bounding box from `[min_x, min_y, max_x, max_y]`.
+    #[inline]
+    pub const fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+
+    /// Horizontal span `max_x - min_x`.
+    #[inline]
+    pub const fn width(&self) -> f64 {
+        self.max_x - self.min_x
+    }
+
+    /// Vertical span `max_y - min_y`.
+    #[inline]
+    pub const fn height(&self) -> f64 {
+        self.max_y - self.min_y
+    }
+
+    /// Convert to `[min_x, min_y, max_x, max_y]`.
+    #[inline]
+    pub const fn to_array(self) -> [f64; 4] {
+        [self.min_x, self.min_y, self.max_x, self.max_y]
+    }
+}
+
+impl From<[f64; 4]> for Bbox {
+    #[inline]
+    fn from([min_x, min_y, max_x, max_y]: [f64; 4]) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+}
+
+impl From<Bbox> for [f64; 4] {
+    #[inline]
+    fn from(b: Bbox) -> Self {
+        b.to_array()
+    }
+}
+
+impl PartialEq<[f64; 4]> for Bbox {
+    #[inline]
+    fn eq(&self, other: &[f64; 4]) -> bool {
+        self.to_array() == *other
+    }
+}
+
+impl PartialEq<Bbox> for [f64; 4] {
+    #[inline]
+    fn eq(&self, other: &Bbox) -> bool {
+        *self == other.to_array()
+    }
+}
+
+impl std::fmt::Display for Bbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{}, {}, {}, {}]",
+            self.min_x, self.min_y, self.max_x, self.max_y
+        )
+    }
+}
+
 /// Validation error returned by the [`NodeGrid`] and [`CellGrid`] constructors.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -90,19 +318,19 @@ impl std::error::Error for GridError {}
 /// Row-major raster with a north-up affine: `(origin_x, origin_y)` is the world position of
 /// grid point `(col = 0, row = 0)`, `step_y` is negative.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Raster<'a> {
+pub(crate) struct Raster<'a, T: Scalar = f64> {
     pub(crate) width: usize,
     pub(crate) height: usize,
+    /// Supplied world bounding box; its `[max_x, min_y]` edges are also returned verbatim for
+    /// the outer column / row so adjacent grids agree on their shared edge.
+    pub(crate) bbox: Bbox,
     pub(crate) origin_x: f64,
     pub(crate) origin_y: f64,
     pub(crate) step_x: f64,
     pub(crate) step_y: f64,
-    /// Supplied `[maxx, miny]`, returned verbatim for the outer column / row so adjacent
-    /// grids agree on their shared edge even when `origin + n * step` would round.
-    far_xy: [f64; 2],
     /// Column / row index lying on the far bbox edge (`usize::MAX` if none, e.g. pixel centres).
     far_idx: [usize; 2],
-    pub(crate) values: Cow<'a, [f64]>,
+    pub(crate) values: Cow<'a, [T]>,
 }
 
 /// How grid points relate to the bbox; each registration has its own construction rule.
@@ -147,15 +375,15 @@ impl Layout {
     }
 }
 
-impl Raster<'_> {
+impl<'a, T: Scalar> Raster<'a, T> {
     /// The single validator: dimensions, index range, backing length, and bbox / cell size.
-    fn new<'a>(
+    fn new(
         layout: Layout,
-        bbox: [f64; 4],
+        bbox: Bbox,
         width: usize,
         height: usize,
-        values: Cow<'a, [f64]>,
-    ) -> Result<Raster<'a>, GridError> {
+        values: Cow<'a, [T]>,
+    ) -> Result<Self, GridError> {
         let min_side = layout.min_side();
         if width < min_side || height < min_side {
             return Err(GridError::TooSmall {
@@ -171,12 +399,13 @@ impl Raster<'_> {
         if width.checked_mul(height) != Some(len) {
             return Err(GridError::LengthMismatch { len, width, height });
         }
-        if !bbox.iter().all(|v| v.is_finite()) {
-            return Err(GridError::NonFiniteBbox { bbox });
+        let arr = bbox.to_array();
+        if !arr.iter().all(|v| v.is_finite()) {
+            return Err(GridError::NonFiniteBbox { bbox: arr });
         }
-        let [minx, miny, maxx, maxy] = bbox;
+        let [minx, miny, maxx, maxy] = arr;
         if !(maxx > minx && maxy > miny) {
-            return Err(GridError::EmptyExtent { bbox });
+            return Err(GridError::EmptyExtent { bbox: arr });
         }
         let dx = (maxx - minx) / (layout.intervals(width) as f64);
         let dy = (maxy - miny) / (layout.intervals(height) as f64);
@@ -193,11 +422,11 @@ impl Raster<'_> {
         Ok(Raster {
             width,
             height,
+            bbox,
             origin_x: minx + inset * dx,
             origin_y: maxy - inset * dy,
             step_x: dx,
             step_y: -dy,
-            far_xy: [maxx, miny],
             far_idx: match layout {
                 Layout::PixelCenters => [usize::MAX; 2],
                 _ => [layout.intervals(width), layout.intervals(height)],
@@ -211,172 +440,330 @@ impl Raster<'_> {
     pub(crate) fn node_xy(&self, col: usize, row: usize) -> [f64; 2] {
         [
             if col == self.far_idx[0] {
-                self.far_xy[0]
+                self.bbox.max_x
             } else {
                 self.origin_x + (col as f64) * self.step_x
             },
             if row == self.far_idx[1] {
-                self.far_xy[1]
+                self.bbox.min_y
             } else {
                 self.origin_y + (row as f64) * self.step_y
             },
         ]
+    }
+
+    /// Finite `(min, max)` across all values, or `None` if every value is non-finite.
+    pub(crate) fn finite_min_max(&self) -> Option<(f64, f64)> {
+        self.values
+            .iter()
+            .map(|v| v.to_f64())
+            .filter(|v| v.is_finite())
+            .fold(None, |acc, v| match acc {
+                None => Some((v, v)),
+                Some((mn, mx)) => Some((v.min(mn), v.max(mx))),
+            })
     }
 }
 
 /// Grid of values sampled **at points** (nodes), for [`contours`](Self::contours) and
 /// [`isobands`](Self::isobands).
 ///
-/// Values are row-major, north-up (row 0 is the `maxy` edge). Non-finite values mark nodata:
+/// Values are row-major, north-up (row 0 is the `max_y` edge). Non-finite values mark nodata:
 /// every cell touching one is skipped. Construction validates everything once; extraction
 /// cannot fail on a malformed grid.
 ///
-/// Input values are borrowed or owned (`&[f64]` or `Vec<f64>`) via [`Cow`].
+/// Input values may be borrowed (`&[T]`, `&Vec<T>`, `&[T; N]`) or owned (`Vec<T>`, `Box<[T]>`,
+/// `Cow<[T]>`) via [`GridValues`]. Use [`pixel_centers_f32`](Self::pixel_centers_f32) /
+/// [`vertices_f32`](Self::vertices_f32) to work directly on `f32` rasters without copying
+/// into `f64`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct NodeGrid<'a> {
-    pub(crate) raster: Raster<'a>,
+pub struct NodeGrid<'a, T: Scalar = f64> {
+    pub(crate) raster: Raster<'a, T>,
 }
 
-impl<'a> NodeGrid<'a> {
+impl<'a> NodeGrid<'a, f64> {
     /// Nodes at pixel centres of a `width x height` raster covering
-    /// `bbox = [minx, miny, maxx, maxy]` (GDAL's `(col + 0.5, row + 0.5)` convention).
+    /// `bbox = [min_x, min_y, max_x, max_y]` (GDAL's `(col + 0.5, row + 0.5)` convention).
     ///
-    /// Requires at least a 2x2 grid and a finite bbox with `maxx > minx`, `maxy > miny`, and
-    /// a cell size resolvable at the bbox's coordinate magnitude.
+    /// Requires at least a 2x2 grid and a finite bbox with `max_x > min_x`, `max_y > min_y`,
+    /// and a cell size resolvable at the bbox's coordinate magnitude.
     pub fn pixel_centers(
-        bbox: [f64; 4],
+        bbox: impl Into<Bbox>,
         width: usize,
         height: usize,
-        values: impl Into<Cow<'a, [f64]>>,
+        values: impl GridValues<'a, f64>,
     ) -> Result<Self, GridError> {
-        let raster = Raster::new(Layout::PixelCenters, bbox, width, height, values.into())?;
+        let raster = Raster::new(
+            Layout::PixelCenters,
+            bbox.into(),
+            width,
+            height,
+            values.into_cow(),
+        )?;
         Ok(Self { raster })
     }
 
     /// Nodes on a lattice whose outer nodes lie **exactly** on the bbox edges: `width` nodes
-    /// span `minx..=maxx`. Neighbouring tiles that share an edge evaluate identical boundary
+    /// span `min_x..=max_x`. Neighbouring tiles that share an edge evaluate identical boundary
     /// vertices, so contours line up across tile seams with no gap.
     ///
     /// Requires at least a 2x2 lattice and the same bbox validation as
     /// [`Self::pixel_centers`].
     pub fn vertices(
-        bbox: [f64; 4],
+        bbox: impl Into<Bbox>,
         width: usize,
         height: usize,
-        values: impl Into<Cow<'a, [f64]>>,
+        values: impl GridValues<'a, f64>,
     ) -> Result<Self, GridError> {
-        let raster = Raster::new(Layout::Vertices, bbox, width, height, values.into())?;
+        let raster = Raster::new(
+            Layout::Vertices,
+            bbox.into(),
+            width,
+            height,
+            values.into_cow(),
+        )?;
+        Ok(Self { raster })
+    }
+}
+
+impl<'a> NodeGrid<'a, f32> {
+    /// Like [`NodeGrid::pixel_centers`], backed directly by `f32` values (widened on the fly
+    /// during extraction, avoiding an `f32 -> f64` copy).
+    pub fn pixel_centers_f32(
+        bbox: impl Into<Bbox>,
+        width: usize,
+        height: usize,
+        values: impl GridValues<'a, f32>,
+    ) -> Result<Self, GridError> {
+        let raster = Raster::new(
+            Layout::PixelCenters,
+            bbox.into(),
+            width,
+            height,
+            values.into_cow(),
+        )?;
         Ok(Self { raster })
     }
 
+    /// Like [`NodeGrid::vertices`], backed directly by `f32` values (widened on the fly during
+    /// extraction, avoiding an `f32 -> f64` copy).
+    pub fn vertices_f32(
+        bbox: impl Into<Bbox>,
+        width: usize,
+        height: usize,
+        values: impl GridValues<'a, f32>,
+    ) -> Result<Self, GridError> {
+        let raster = Raster::new(
+            Layout::Vertices,
+            bbox.into(),
+            width,
+            height,
+            values.into_cow(),
+        )?;
+        Ok(Self { raster })
+    }
+}
+
+impl<'a, T: Scalar> NodeGrid<'a, T> {
     /// Number of nodes per row.
+    #[inline]
     pub fn width(&self) -> usize {
         self.raster.width
     }
 
     /// Number of rows.
+    #[inline]
     pub fn height(&self) -> usize {
         self.raster.height
     }
 
+    /// World bounding box supplied at construction.
+    #[inline]
+    pub fn bbox(&self) -> Bbox {
+        self.raster.bbox
+    }
+
     /// Row-major `width * height` values.
-    pub fn values(&self) -> &[f64] {
+    #[inline]
+    pub fn values(&self) -> &[T] {
         &self.raster.values
     }
 
     /// Finite `(min, max)` across all nodes, or `None` if every node is non-finite.
     pub fn finite_min_max(&self) -> Option<(f64, f64)> {
-        self.values()
-            .iter()
-            .filter(|v| v.is_finite())
-            .fold(None, |acc, &v| match acc {
-                None => Some((v, v)),
-                Some((mn, mx)) => Some((v.min(mn), v.max(mx))),
-            })
+        self.raster.finite_min_max()
     }
 
     /// Marching-squares isolines at each of `levels`, chained into polylines in world
-    /// coordinates. Closed loops satisfy `first == last`.
+    /// coordinates, using [`Limits::default()`].
     ///
     /// Returns one [`Contour`] per level that produced at least one line, in input order.
     /// Saddles are resolved with the bilinear asymptotic decider; a node exactly equal to a
     /// level counts as above it.
     ///
+    /// Use [`Self::contours_with_limits`] to specify custom vertex or edge caps.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NonFiniteLevel`] if any level is `NaN` or infinite, and
+    /// [`Error::LimitExceeded`] if the default caps are exceeded.
+    pub fn contours(&self, levels: &[f64]) -> Result<Vec<Contour>, Error> {
+        self.contours_with_limits(levels, Limits::default())
+    }
+
+    /// Marching-squares isolines at each of `levels` with explicit resource [`Limits`].
+    ///
+    /// See [`Self::contours`] for algorithm semantics.
+    ///
     /// # Errors
     ///
     /// [`Error::NonFiniteLevel`] if any level is `NaN` or infinite, and
     /// [`Error::LimitExceeded`] as soon as `limits` is exceeded.
-    pub fn contours(&self, levels: &[f64], limits: Limits) -> Result<Vec<Contour>, Error> {
+    pub fn contours_with_limits(
+        &self,
+        levels: &[f64],
+        limits: Limits,
+    ) -> Result<Vec<Contour>, Error> {
         crate::contours::march(&self.raster, levels, limits)
     }
 
     /// Filled bands `[breaks[i], breaks[i + 1])` as polygons with nested holes, in world
-    /// coordinates. Threshold ties belong to the upper band.
+    /// coordinates, using [`Limits::default()`]. Threshold ties belong to the upper band.
     ///
     /// Returns one [`Isoband`] per non-empty band, in ascending order. Fewer than two breaks
-    /// yields no bands.
+    /// yields no bands. Use [`Self::isobands_with_limits`] to specify custom caps.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NonFiniteLevel`] for a `NaN` or infinite break, [`Error::UnsortedBreaks`] if
+    /// breaks are not strictly increasing, and [`Error::LimitExceeded`] if the default caps
+    /// are exceeded.
+    pub fn isobands(&self, breaks: &[f64]) -> Result<Vec<Isoband>, Error> {
+        self.isobands_with_limits(breaks, Limits::default())
+    }
+
+    /// Filled bands `[breaks[i], breaks[i + 1])` with explicit resource [`Limits`].
+    ///
+    /// See [`Self::isobands`] for algorithm semantics.
     ///
     /// # Errors
     ///
     /// [`Error::NonFiniteLevel`] for a `NaN` or infinite break, [`Error::UnsortedBreaks`] if
     /// breaks are not strictly increasing, and [`Error::LimitExceeded`] as soon as `limits`
     /// is exceeded.
-    pub fn isobands(&self, breaks: &[f64], limits: Limits) -> Result<Vec<Isoband>, Error> {
+    pub fn isobands_with_limits(
+        &self,
+        breaks: &[f64],
+        limits: Limits,
+    ) -> Result<Vec<Isoband>, Error> {
         crate::isobands::march(&self.raster, breaks, limits)
     }
 }
 
 /// Grid of values covering **pixel areas**, for [`polygonize`](Self::polygonize).
 ///
-/// Values are row-major, north-up (row 0 is the `maxy` edge). Non-finite values mark nodata.
+/// Values are row-major, north-up (row 0 is the `max_y` edge). Non-finite values (and finite
+/// values outside the representable `i64` range `[i64::MIN as f64, 2^63)`) mark nodata.
 /// Construction validates everything once.
+///
+/// Use [`CellGrid::from_f32`] to work directly on `f32` rasters without copying into `f64`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CellGrid<'a> {
-    /// Origin is the `(0, 0)` pixel **corner** (`minx`, `maxy`).
-    pub(crate) raster: Raster<'a>,
+pub struct CellGrid<'a, T: Scalar = f64> {
+    /// Origin is the `(0, 0)` pixel **corner** (`min_x`, `max_y`).
+    pub(crate) raster: Raster<'a, T>,
 }
 
-impl<'a> CellGrid<'a> {
-    /// A `width x height` raster of pixels covering `bbox = [minx, miny, maxx, maxy]`.
+impl<'a> CellGrid<'a, f64> {
+    /// A `width x height` raster of pixels covering `bbox = [min_x, min_y, max_x, max_y]`.
     ///
     /// Requires a non-empty grid (a single row or column is fine) and a finite bbox with
-    /// `maxx > minx`, `maxy > miny`, and a resolvable cell size.
+    /// `max_x > min_x`, `max_y > min_y`, and a resolvable cell size.
     pub fn new(
-        bbox: [f64; 4],
+        bbox: impl Into<Bbox>,
         width: usize,
         height: usize,
-        values: impl Into<Cow<'a, [f64]>>,
+        values: impl GridValues<'a, f64>,
     ) -> Result<Self, GridError> {
-        let raster = Raster::new(Layout::Cells, bbox, width, height, values.into())?;
+        let raster = Raster::new(Layout::Cells, bbox.into(), width, height, values.into_cow())?;
         Ok(Self { raster })
     }
+}
 
+impl<'a> CellGrid<'a, f32> {
+    /// Like [`CellGrid::new`], backed directly by `f32` values (widened on the fly during
+    /// extraction, avoiding an `f32 -> f64` copy).
+    pub fn from_f32(
+        bbox: impl Into<Bbox>,
+        width: usize,
+        height: usize,
+        values: impl GridValues<'a, f32>,
+    ) -> Result<Self, GridError> {
+        let raster = Raster::new(Layout::Cells, bbox.into(), width, height, values.into_cow())?;
+        Ok(Self { raster })
+    }
+}
+
+impl<'a, T: Scalar> CellGrid<'a, T> {
     /// Number of pixels per row.
+    #[inline]
     pub fn width(&self) -> usize {
         self.raster.width
     }
 
     /// Number of rows.
+    #[inline]
     pub fn height(&self) -> usize {
         self.raster.height
     }
 
+    /// World bounding box supplied at construction.
+    #[inline]
+    pub fn bbox(&self) -> Bbox {
+        self.raster.bbox
+    }
+
     /// Row-major `width * height` values.
-    pub fn values(&self) -> &[f64] {
+    #[inline]
+    pub fn values(&self) -> &[T] {
         &self.raster.values
     }
 
-    /// GDAL-style polygonization (4-connectivity) along exact pixel edges.
+    /// Finite `(min, max)` across all cells, or `None` if every cell is non-finite.
+    pub fn finite_min_max(&self) -> Option<(f64, f64)> {
+        self.raster.finite_min_max()
+    }
+
+    /// GDAL-style polygonization (4-connectivity) along exact pixel edges, using
+    /// [`Limits::default()`].
     ///
-    /// Finite values are rounded to `i64` classes; non-finite pixels are nodata and excluded.
+    /// Finite values in `[i64::MIN as f64, 2^63)` (the representable `i64` range
+    /// `[i64::MIN, i64::MAX]`) are rounded to `i64` classes. Non-finite pixels (`NaN`, `±inf`)
+    /// **and** finite values outside `[i64::MIN as f64, 2^63)` are treated as nodata and
+    /// excluded.
+    ///
     /// Collinear runs are merged, and holes are nested inside their enclosing exterior.
-    /// Returns one [`ClassPolygons`] per class, sorted ascending by class.
+    /// Returns one [`ClassPolygons`] per class, sorted ascending by class. Use
+    /// [`Self::polygonize_with_limits`] to specify custom caps.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LimitExceeded`] if the default caps are exceeded, or [`Error::Topology`] on
+    /// an internal tracing failure.
+    pub fn polygonize(&self) -> Result<Vec<ClassPolygons>, Error> {
+        self.polygonize_with_limits(Limits::default())
+    }
+
+    /// GDAL-style polygonization (4-connectivity) along exact pixel edges with explicit
+    /// resource [`Limits`].
+    ///
+    /// Finite values in `[i64::MIN as f64, 2^63)` are rounded to `i64` classes; non-finite
+    /// values and finite values outside that range are treated as nodata and excluded.
     ///
     /// # Errors
     ///
     /// [`Error::LimitExceeded`] as soon as `limits` is exceeded, or [`Error::Topology`] on an
     /// internal tracing failure.
-    pub fn polygonize(&self, limits: Limits) -> Result<Vec<ClassPolygons>, Error> {
+    pub fn polygonize_with_limits(&self, limits: Limits) -> Result<Vec<ClassPolygons>, Error> {
         crate::polygonize::polygonize(&self.raster, limits)
     }
 }

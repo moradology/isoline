@@ -31,22 +31,22 @@ The grid type decides how values relate to the bbox, so a raster can't be passed
 ## Example
 
 ```rust
-use isoline::{CellGrid, Limits, NodeGrid};
+use isoline::{Bbox, CellGrid, NodeGrid};
 
 let values = vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0];
 let extent = 4096.0;
-let bbox = [0.0, 0.0, extent, extent];
-let grid = NodeGrid::vertices(bbox, 3, 3, &values[..])?;
+let bbox = Bbox::new(0.0, 0.0, extent, extent);
+let grid = NodeGrid::vertices(bbox, 3, 3, &values)?;
 
-let contours = grid.contours(&[5.0], Limits::default())?;
+let contours = grid.contours(&[5.0])?;
 assert_eq!(contours.len(), 1);
 assert!(!contours[0].lines.is_empty());
 
-let bands = grid.isobands(&[5.0, 20.0], Limits::default())?;
+let bands = grid.isobands(&[5.0, 20.0])?;
 assert_eq!(bands[0].polygons.len(), 1);
 assert!(bands[0].polygons[0].holes.is_empty());
 
-let classes = CellGrid::new(bbox, 3, 3, &values[..])?.polygonize(Limits::default())?;
+let classes = CellGrid::new(bbox, 3, 3, &values)?.polygonize()?;
 assert_eq!(classes.iter().map(|c| c.class).collect::<Vec<_>>(), [0, 10]);
 
 # #[cfg(feature = "mvt")]

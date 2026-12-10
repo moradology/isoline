@@ -18,7 +18,7 @@
 //! * Rotated geotransforms have no isoline equivalent (axis-aligned bbox only); south-up
 //!   rasters are covered by flipping rows.
 
-use isoline::{CellGrid, Limits, NodeGrid, Polygon};
+use isoline::{CellGrid, NodeGrid, Polygon};
 
 type Pt = [f64; 2];
 
@@ -404,9 +404,7 @@ fn compare_contour(c: &Case) -> Result<(), String> {
         Err(_) if c.w < 2 || c.h < 2 => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
-    let got = grid
-        .contours(&c.levels, Limits::default())
-        .map_err(|e| e.to_string())?;
+    let got = grid.contours(&c.levels).map_err(|e| e.to_string())?;
     let eps = pixel(c) * 1e-5;
     let rect = lattice(c);
     for level in &c.levels {
@@ -511,9 +509,7 @@ fn compare_isoband(c: &Case) -> Result<(), String> {
         Err(_) if c.w < 2 || c.h < 2 => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
-    let got = grid
-        .isobands(&c.levels, Limits::default())
-        .map_err(|e| e.to_string())?;
+    let got = grid.isobands(&c.levels).map_err(|e| e.to_string())?;
     let rect = lattice(c);
     let px = pixel(c);
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -587,9 +583,7 @@ fn compare_isoband(c: &Case) -> Result<(), String> {
 
 fn compare_polygonize(c: &Case) -> Result<(), String> {
     let grid = CellGrid::new(c.bbox, c.w, c.h, c.values.as_slice()).map_err(|e| e.to_string())?;
-    let got = grid
-        .polygonize(Limits::default())
-        .map_err(|e| e.to_string())?;
+    let got = grid.polygonize().map_err(|e| e.to_string())?;
     let eps = pixel(c) * 1e-9;
     let mut classes: Vec<i64> = c.polys.iter().map(|(k, _)| k[0] as i64).collect();
     classes.sort_unstable();

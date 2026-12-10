@@ -120,11 +120,18 @@ fn single_row_and_column_are_valid_cell_grids_but_not_node_grids() {
     let cells = CellGrid::new(bbox, 3, 1, [1.0, 2.0, 2.0].as_slice()).unwrap();
     assert_eq!((cells.width(), cells.height()), (3, 1));
     assert_eq!(cells.values(), [1.0, 2.0, 2.0]);
-    let classes = cells.polygonize(crate::Limits::UNLIMITED).unwrap();
+    let classes = cells
+        .polygonize_with_limits(crate::Limits::UNLIMITED)
+        .unwrap();
     assert_eq!(classes.len(), 2);
     assert!(NodeGrid::vertices(bbox, 3, 1, [1.0, 2.0, 2.0].as_slice()).is_err());
     let one = CellGrid::new([0.0, 0.0, 1.0, 1.0], 1, 1, vec![5.0]).unwrap();
-    assert_eq!(one.polygonize(crate::Limits::UNLIMITED).unwrap().len(), 1);
+    assert_eq!(
+        one.polygonize_with_limits(crate::Limits::UNLIMITED)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -145,13 +152,75 @@ fn registration_places_points_at_centres_edges_or_corners() {
 #[test]
 fn borrowed_and_owned_values_are_equivalent() {
     let vals = vec![0.0, 1.0, 2.0, 3.0];
-    let borrowed = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &vals[..]).unwrap();
+    let borrowed = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &vals).unwrap();
+    let sliced = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &vals[..]).unwrap();
     let owned = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vals.clone()).unwrap();
+    let from_arr = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, [0.0, 1.0, 2.0, 3.0]).unwrap();
+    let from_arr_ref =
+        NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &[0.0, 1.0, 2.0, 3.0]).unwrap();
+    assert_eq!(borrowed, sliced);
     assert_eq!(borrowed, owned);
+    assert_eq!(borrowed, from_arr);
+    assert_eq!(borrowed, from_arr_ref);
     assert!(matches!(borrowed.raster.values, Cow::Borrowed(_)));
+    assert!(matches!(from_arr_ref.raster.values, Cow::Borrowed(_)));
     assert_eq!(borrowed.finite_min_max(), Some((0.0, 3.0)));
     let nodata = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![f64::NAN; 4]).unwrap();
     assert_eq!(nodata.finite_min_max(), None);
+}
+
+#[test]
+fn bbox_struct_and_grid_bbox_accessors_roundtrip() {
+    let bbox = Bbox::new(-10.0, 20.0, 30.0, 50.0);
+    assert_eq!(bbox.width(), 40.0);
+    assert_eq!(bbox.height(), 30.0);
+    assert_eq!(bbox.to_array(), [-10.0, 20.0, 30.0, 50.0]);
+    assert_eq!(bbox, [-10.0, 20.0, 30.0, 50.0]);
+    assert_eq!([-10.0, 20.0, 30.0, 50.0], bbox);
+    assert_eq!(bbox.to_string(), "[-10, 20, 30, 50]");
+
+    let vals = vec![1.0, f64::NAN, 5.0, -2.0];
+    let pc = NodeGrid::pixel_centers(bbox, 2, 2, &vals).unwrap();
+    let vx = NodeGrid::vertices(bbox, 2, 2, &vals).unwrap();
+    let cg = CellGrid::new(bbox, 2, 2, &vals).unwrap();
+    assert_eq!(pc.bbox(), bbox);
+    assert_eq!(vx.bbox(), bbox);
+    assert_eq!(cg.bbox(), bbox);
+    assert_eq!(cg.finite_min_max(), Some((-2.0, 5.0)));
+
+    let all_nan = CellGrid::new(bbox, 2, 2, &[f64::NAN; 4]).unwrap();
+    assert_eq!(all_nan.finite_min_max(), None);
+}
+
+#[test]
+fn f32_grids_match_f64_extraction_without_conversion_copy() {
+    let f32_vals: Vec<f32> = vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0];
+    let f64_vals: Vec<f64> = f32_vals.iter().map(|&v| f64::from(v)).collect();
+    let bbox = Bbox::new(0.0, 0.0, 100.0, 100.0);
+
+    let g32 = NodeGrid::vertices_f32(bbox, 3, 3, &f32_vals).unwrap();
+    let g64 = NodeGrid::vertices(bbox, 3, 3, &f64_vals).unwrap();
+    assert!(matches!(g32.raster.values, Cow::Borrowed(_)));
+    assert_eq!(g32.bbox(), bbox);
+    assert_eq!(g32.finite_min_max(), Some((0.0, 10.0)));
+    assert_eq!(g32.contours(&[5.0]).unwrap(), g64.contours(&[5.0]).unwrap());
+    assert_eq!(
+        g32.isobands(&[0.0, 5.0, 15.0]).unwrap(),
+        g64.isobands(&[0.0, 5.0, 15.0]).unwrap()
+    );
+
+    let pc32 = NodeGrid::pixel_centers_f32(bbox, 3, 3, f32_vals.clone()).unwrap();
+    let pc64 = NodeGrid::pixel_centers(bbox, 3, 3, f64_vals.clone()).unwrap();
+    assert_eq!(
+        pc32.contours(&[5.0]).unwrap(),
+        pc64.contours(&[5.0]).unwrap()
+    );
+
+    let c32 = CellGrid::from_f32(bbox, 3, 3, &f32_vals).unwrap();
+    let c64 = CellGrid::new(bbox, 3, 3, &f64_vals).unwrap();
+    assert!(matches!(c32.raster.values, Cow::Borrowed(_)));
+    assert_eq!(c32.finite_min_max(), Some((0.0, 10.0)));
+    assert_eq!(c32.polygonize().unwrap(), c64.polygonize().unwrap());
 }
 
 #[test]

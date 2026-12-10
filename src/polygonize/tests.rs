@@ -10,7 +10,7 @@ fn touching_hole_and_shell_are_individually_simple() {
         vec![1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0],
     )
     .unwrap();
-    let classes = grid.polygonize(Limits::UNLIMITED).unwrap();
+    let classes = grid.polygonize_with_limits(Limits::UNLIMITED).unwrap();
     let polys = &classes.iter().find(|c| c.class == 1).unwrap().polygons;
     assert_eq!(polys.len(), 1);
     assert_eq!(polys[0].holes.len(), 1);
@@ -27,7 +27,11 @@ fn touching_hole_and_shell_are_individually_simple() {
 #[test]
 fn two_to_the_63_is_outside_the_class_range() {
     let grid = CellGrid::new([0.0, 0.0, 1.0, 1.0], 1, 1, vec![2.0_f64.powi(63)]).unwrap();
-    assert!(grid.polygonize(Limits::UNLIMITED).unwrap().is_empty());
+    assert!(
+        grid.polygonize_with_limits(Limits::UNLIMITED)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -63,7 +67,9 @@ fn polygonize_nested_islands_holes_and_nodata_on_pixel_corners() {
         1.0, //
     ];
     let grid = CellGrid::new([0.0, 0.0, 5.0, 5.0], 5, 5, vals).unwrap();
-    let classes = grid.polygonize(Limits::vertices(100_000)).unwrap();
+    let classes = grid
+        .polygonize_with_limits(Limits::vertices(100_000))
+        .unwrap();
     assert_eq!(classes.len(), 2);
     assert_eq!(classes[0].class, 1);
     assert_eq!(classes[1].class, 2);
@@ -114,7 +120,7 @@ fn checkerboard_polygonize_fails_during_edge_collection() {
     let grid = CellGrid::new([0.0, 0.0, n as f64, n as f64], n, n, vals).unwrap();
     // A checkerboard yields 4 directed edges per pixel (~1M here); the budget must trip first.
     assert_eq!(
-        grid.polygonize(Limits::UNLIMITED.with_max_edges(1_000)),
+        grid.polygonize_with_limits(Limits::UNLIMITED.with_max_edges(1_000)),
         Err(Error::LimitExceeded {
             resource: Resource::Edges,
             limit: 1_000
@@ -122,7 +128,7 @@ fn checkerboard_polygonize_fails_during_edge_collection() {
     );
     // `Limits::vertices` derives the edge budget from the vertex cap.
     assert_eq!(
-        grid.polygonize(Limits::vertices(1_000)),
+        grid.polygonize_with_limits(Limits::vertices(1_000)),
         Err(Error::LimitExceeded {
             resource: Resource::Edges,
             limit: 8_000
@@ -135,7 +141,9 @@ fn polygonize_edge_budget_does_not_reject_simple_large_regions() {
     // A single 300x300 class has 1200 boundary edges but only 5 output vertices.
     let n = 300;
     let grid = CellGrid::new([0.0, 0.0, n as f64, n as f64], n, n, vec![7.0; n * n]).unwrap();
-    let classes = grid.polygonize(Limits::vertices(1_000)).unwrap();
+    let classes = grid
+        .polygonize_with_limits(Limits::vertices(1_000))
+        .unwrap();
     assert_eq!(classes.len(), 1);
     assert_eq!(classes[0].polygons[0].exterior.len(), 5);
 }
@@ -143,7 +151,7 @@ fn polygonize_edge_budget_does_not_reject_simple_large_regions() {
 #[test]
 fn pixel_corners_land_exactly_on_the_bbox() {
     let grid = CellGrid::new([100.0, 200.0, 103.0, 202.0], 3, 2, vec![4.0; 6]).unwrap();
-    let classes = grid.polygonize(Limits::UNLIMITED).unwrap();
+    let classes = grid.polygonize_with_limits(Limits::UNLIMITED).unwrap();
     let mut ext = classes[0].polygons[0].exterior.clone();
     ext.pop();
     ext.sort_by(|a, b| a.partial_cmp(b).unwrap());

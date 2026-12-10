@@ -45,6 +45,7 @@ impl Limits {
     };
 
     /// Cap output at `max` vertices, with an edge budget of `max * 8`.
+    #[inline]
     pub const fn vertices(max: usize) -> Self {
         Self {
             max_vertices: max,
@@ -53,6 +54,7 @@ impl Limits {
     }
 
     /// Replace the intermediate edge cap.
+    #[inline]
     #[must_use]
     pub const fn with_max_edges(self, max: usize) -> Self {
         Self {
@@ -62,11 +64,13 @@ impl Limits {
     }
 
     /// Output vertex cap (`usize::MAX` when unlimited).
+    #[inline]
     pub const fn max_vertices(&self) -> usize {
         self.max_vertices
     }
 
     /// Intermediate edge cap (`usize::MAX` when unlimited).
+    #[inline]
     pub const fn max_edges(&self) -> usize {
         self.max_edges
     }

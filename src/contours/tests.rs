@@ -21,12 +21,14 @@ fn offset_ramp_and_asymmetric_saddle_cross_the_expected_edges() {
     let cell = |values| NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, values).unwrap();
     let z = 1e9;
     let ramp = cell(vec![z - 0.5, z + 0.5, z - 0.5, z + 0.5]);
-    let lines = &ramp.contours(&[z], Limits::UNLIMITED).unwrap()[0].lines;
+    let lines = &ramp.contours_with_limits(&[z], Limits::UNLIMITED).unwrap()[0].lines;
     assert_eq!(lines, &[vec![[0.5, 1.0], [0.5, 0.0]]]);
 
     for scale in [1.0, 1e-200, 1e200] {
         let saddle = cell(vec![10.0 * scale, -4.0 * scale, -4.0 * scale, scale]);
-        let levels = saddle.contours(&[0.0], Limits::UNLIMITED).unwrap();
+        let levels = saddle
+            .contours_with_limits(&[0.0], Limits::UNLIMITED)
+            .unwrap();
         assert_eq!(levels[0].lines.len(), 2);
         for line in &levels[0].lines {
             assert_eq!(line.len(), 2);
@@ -37,7 +39,7 @@ fn offset_ramp_and_asymmetric_saddle_cross_the_expected_edges() {
         }
         assert_eq!(
             saddle
-                .isobands(&[0.0, 11.0 * scale], Limits::UNLIMITED)
+                .isobands_with_limits(&[0.0, 11.0 * scale], Limits::UNLIMITED)
                 .unwrap()[0]
                 .polygons
                 .len(),
@@ -59,7 +61,7 @@ fn analytical_gaussian_hill_produces_closed_rings_within_1e4() {
     }
     let grid = NodeGrid::vertices([-1.0, -1.0, 1.0, 1.0], n, n, vals).unwrap();
     let levels = [20.0, 40.0, 60.0, 80.0];
-    let extracted = grid.contours(&levels, Limits::default()).unwrap();
+    let extracted = grid.contours(&levels).unwrap();
     assert_eq!(extracted.len(), 4);
     for lvl in &extracted {
         assert_eq!(
@@ -88,7 +90,9 @@ fn saddle_quad_disambiguates_and_nodata_holes_break_cleanly() {
     // At z=4.0 (< center=5.0), high ridge bridges TR-BL cleanly into 2 non-crossing lines.
     let saddle =
         NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 10.0, 10.0, 0.0]).unwrap();
-    let res_low = saddle.contours(&[4.0], Limits::vertices(1000)).unwrap();
+    let res_low = saddle
+        .contours_with_limits(&[4.0], Limits::vertices(1000))
+        .unwrap();
     assert_eq!(res_low[0].lines.len(), 2);
 
     // Nodata hole breaks loop cleanly into open chain without NaN coordinates.
@@ -111,7 +115,9 @@ fn saddle_quad_disambiguates_and_nodata_holes_break_cleanly() {
         0.0, //
     ];
     let hole_grid = NodeGrid::vertices([0.0, 0.0, 3.0, 3.0], 4, 4, vals).unwrap();
-    let res_hole = hole_grid.contours(&[5.0], Limits::vertices(1000)).unwrap();
+    let res_hole = hole_grid
+        .contours_with_limits(&[5.0], Limits::vertices(1000))
+        .unwrap();
     assert!(!res_hole.is_empty());
     for line in &res_hole[0].lines {
         assert!(line.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
@@ -136,9 +142,11 @@ fn adjacent_vertex_aligned_tiles_share_exact_boundary_coordinates() {
     };
     let g_left = eval_tile(0.0, 1.0);
     let g_right = eval_tile(1.0, 2.0);
-    let c_left = g_left.contours(&[125.0], Limits::vertices(10_000)).unwrap();
+    let c_left = g_left
+        .contours_with_limits(&[125.0], Limits::vertices(10_000))
+        .unwrap();
     let c_right = g_right
-        .contours(&[125.0], Limits::vertices(10_000))
+        .contours_with_limits(&[125.0], Limits::vertices(10_000))
         .unwrap();
 
     let left_seam = c_left[0]
@@ -166,13 +174,13 @@ fn non_finite_levels_are_rejected_with_their_index() {
     let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 1.0, 1.0, 0.0]).unwrap();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(
-            grid.contours(&[0.5, bad], Limits::UNLIMITED),
+            grid.contours_with_limits(&[0.5, bad], Limits::UNLIMITED),
             Err(Error::NonFiniteLevel { index: 1 })
         );
     }
     // Unsorted and repeated levels are fine for contours.
     let out = grid
-        .contours(&[0.75, 0.25, 0.25], Limits::UNLIMITED)
+        .contours_with_limits(&[0.75, 0.25, 0.25], Limits::UNLIMITED)
         .unwrap();
     let levels: Vec<f64> = out.iter().map(|c| c.level).collect();
     assert_eq!(levels, [0.75, 0.25, 0.25]);
@@ -192,17 +200,17 @@ fn checkerboard_contours_fail_during_segment_collection() {
     };
     // Edge cap alone (vertex cap disabled) must trip during collection.
     let only_edges = Limits::UNLIMITED.with_max_edges(1_000);
-    assert_eq!(grid.contours(&[0.5], only_edges), Err(edges));
+    assert_eq!(grid.contours_with_limits(&[0.5], only_edges), Err(edges));
     // The vertex cap also trips early (every segment yields >= 1 vertex).
     assert_eq!(
-        grid.contours(&[0.5], Limits::vertices(1_000)),
+        grid.contours_with_limits(&[0.5], Limits::vertices(1_000)),
         Err(vertices)
     );
     // Unlimited still succeeds on a small checkerboard.
     let small = NodeGrid::vertices([0.0, 0.0, 8.0, 8.0], 8, 8, checkerboard(8)).unwrap();
     assert!(
         !small
-            .contours(&[0.5], Limits::UNLIMITED)
+            .contours_with_limits(&[0.5], Limits::UNLIMITED)
             .unwrap()
             .is_empty()
     );
@@ -215,28 +223,33 @@ fn vertex_cap_is_enforced_uniformly_across_extractors() {
     let n = 8;
     let vals: Vec<f64> = checkerboard(n);
     let bbox = [0.0, 0.0, n as f64, n as f64];
-    let vgrid = NodeGrid::vertices(bbox, n, n, &vals[..]).unwrap();
-    let pgrid = CellGrid::new(bbox, n, n, &vals[..]).unwrap();
+    let vgrid = NodeGrid::vertices(bbox, n, n, &vals).unwrap();
+    let pgrid = CellGrid::new(bbox, n, n, &vals).unwrap();
 
     let err = Error::LimitExceeded {
         resource: Resource::Vertices,
         limit: 5,
     };
-    assert_eq!(vgrid.contours(&[0.5], limits).unwrap_err(), err);
-    assert_eq!(vgrid.isobands(&[0.5, 2.0], limits).unwrap_err(), err);
-    assert_eq!(pgrid.polygonize(limits).unwrap_err(), err);
+    assert_eq!(vgrid.contours_with_limits(&[0.5], limits).unwrap_err(), err);
+    assert_eq!(
+        vgrid.isobands_with_limits(&[0.5, 2.0], limits).unwrap_err(),
+        err
+    );
+    assert_eq!(pgrid.polygonize_with_limits(limits).unwrap_err(), err);
 
     let off = Limits::UNLIMITED;
-    assert!(vgrid.contours(&[0.5], off).is_ok());
-    assert!(vgrid.isobands(&[0.5, 2.0], off).is_ok());
-    assert!(pgrid.polygonize(off).is_ok());
+    assert!(vgrid.contours_with_limits(&[0.5], off).is_ok());
+    assert!(vgrid.isobands_with_limits(&[0.5, 2.0], off).is_ok());
+    assert!(pgrid.polygonize_with_limits(off).is_ok());
 }
 
 #[test]
 fn empty_output_does_not_reserve_per_level() {
     let grid = crate::NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0; 4]).unwrap();
     let levels = vec![1.0; 1_000_000];
-    let out = grid.contours(&levels, crate::Limits::vertices(0)).unwrap();
+    let out = grid
+        .contours_with_limits(&levels, crate::Limits::vertices(0))
+        .unwrap();
     assert!(out.is_empty());
     assert_eq!(out.capacity(), 0);
 }

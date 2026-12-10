@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::geom::shoelace_2x_i128;
-use crate::grid::Raster;
+use crate::grid::{Raster, Scalar};
 use crate::isobands::{TracedRing, nest_rings};
 use crate::limits::Budget;
 use crate::{ClassPolygons, Error, Limits};
@@ -18,14 +18,18 @@ use crate::{ClassPolygons, Error, Limits};
 /// Directed pixel-corner edges are charged against the edge budget while they are collected,
 /// so adversarial rasters (e.g. a checkerboard, four edges per pixel) fail with bounded peak
 /// memory instead of materializing the full edge graph before the vertex cap is checked.
-pub(crate) fn polygonize(grid: &Raster<'_>, limits: Limits) -> Result<Vec<ClassPolygons>, Error> {
+pub(crate) fn polygonize<T: Scalar>(
+    grid: &Raster<'_, T>,
+    limits: Limits,
+) -> Result<Vec<ClassPolygons>, Error> {
     // Construction guarantees a non-empty grid whose corners (`0..=w`, `0..=h`) fit `i32`.
     let w = grid.width;
     let h = grid.height;
     let mut budget = Budget::new(limits, false);
 
     let mut classes: Vec<Option<i64>> = Vec::with_capacity(w * h);
-    for &v in grid.values.iter() {
+    for &raw in grid.values.iter() {
+        let v = raw.to_f64();
         if v.is_finite() && v >= (i64::MIN as f64) && v < -(i64::MIN as f64) {
             classes.push(Some(v.round() as i64));
         } else {
