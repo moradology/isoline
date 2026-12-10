@@ -1,25 +1,16 @@
-//! Pure-Rust saddle-consistent filled marching-squares isobands (`march_isobands`, #788).
+//! Saddle-consistent filled marching-squares isobands.
 //!
-//! Shares contour interpolation and the bilinear asymptotic decider with
-//! [`super::contours::march_contours`]. Threshold ties belong to the upper band.
+//! Shares contour interpolation and the bilinear asymptotic decider with the contour
+//! extractor. Threshold ties belong to the upper band.
 
 use std::collections::HashMap;
 
-use super::contours::{
-    Budget, CellEdge, ContourGrid, EdgeAxis, EdgeKey, ExtractLimits, interp_edge, level_segments,
-};
+use crate::contours::{CellEdge, EdgeAxis, EdgeKey, interp_edge, level_segments};
+use crate::error::check_finite;
 use crate::geom::shoelace_2x_f64;
-
-/// Extracted filled polygon bands for interval `[min_elevation, max_elevation)`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IsobandLevel {
-    /// Inclusive lower threshold of the band.
-    pub min_elevation: f64,
-    /// Exclusive upper threshold of the band.
-    pub max_elevation: f64,
-    /// Polygons `[exterior, hole1, hole2, ...]`; every ring is closed (`first == last`).
-    pub polygons: Vec<Vec<Vec<[f64; 2]>>>,
-}
+use crate::grid::Raster;
+use crate::limits::Budget;
+use crate::{Error, Isoband, Limits, Polygon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ThresholdKind {
@@ -53,36 +44,24 @@ struct DirSeg {
 
 /// March filled `[breaks[i], breaks[i+1])` isobands across `grid`.
 ///
-/// `breaks` should be strictly increasing finite thresholds. Returns one [`IsobandLevel`] per
-/// non-empty band `[lo, hi)`, with exterior rings and nested holes cleanly grouped.
-/// Passing `max_vertices == 0` disables the vertex cap (unlimited). The intermediate segment
-/// budget is derived via [`ExtractLimits::from_max_vertices`]; use
-/// [`march_isobands_with_limits`] to set it explicitly.
-pub fn march_isobands(
-    grid: &ContourGrid,
-    breaks: &[f64],
-    max_vertices: usize,
-) -> Result<Vec<IsobandLevel>, String> {
-    march_isobands_with_limits(grid, breaks, ExtractLimits::from_max_vertices(max_vertices))
-}
-
-/// [`march_isobands`] with explicit vertex and intermediate-segment caps.
-///
-/// Directed band-boundary segments are charged against `limits.max_edges` (and, since every
-/// segment becomes at least one output vertex, against `limits.max_vertices`) as they are
+/// Directed band-boundary segments are charged against the edge budget (and, since every
+/// segment becomes at least one output vertex, against the vertex cap) as they are
 /// collected, so noisy grids fail before the full segment graph is materialized.
-pub fn march_isobands_with_limits(
-    grid: &ContourGrid,
+pub(crate) fn march(
+    grid: &Raster<'_>,
     breaks: &[f64],
-    limits: ExtractLimits,
-) -> Result<Vec<IsobandLevel>, String> {
-    grid.validate_backing_slice(2)?;
+    limits: Limits,
+) -> Result<Vec<Isoband>, Error> {
+    check_finite(breaks)?;
+    if let Some(i) = breaks.windows(2).position(|pair| pair[0] >= pair[1]) {
+        return Err(Error::UnsortedBreaks { index: i + 1 });
+    }
     if breaks.len() < 2 {
         return Ok(Vec::new());
     }
     let w = grid.width;
     let h = grid.height;
-    let mut budget = Budget::new(limits, "isoband", true);
+    let mut budget = Budget::new(limits, true);
 
     let cell_cols = w - 1;
     let cell_rows = h - 1;
@@ -101,11 +80,7 @@ pub fn march_isobands_with_limits(
     let mut out = Vec::with_capacity(breaks.len() - 1);
 
     for pair in breaks.windows(2) {
-        let lo = pair[0];
-        let hi = pair[1];
-        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-            continue;
-        }
+        let [lo, hi] = [pair[0], pair[1]];
         let mut segs: Vec<DirSeg> = Vec::new();
         let mut out_adj: HashMap<TopoVertex, Vec<usize>> = HashMap::new();
         let pushed = std::cell::Cell::new(0usize);
@@ -362,11 +337,11 @@ pub fn march_isobands_with_limits(
         }
 
         let rings = trace_closed_rings(&segs, &out_adj, &mut budget)?;
-        let polygons = nest_rings(rings);
+        let polygons = nest_rings(rings)?;
         if !polygons.is_empty() {
-            out.push(IsobandLevel {
-                min_elevation: lo,
-                max_elevation: hi,
+            out.push(Isoband {
+                lower: lo,
+                upper: hi,
                 polygons,
             });
         }
@@ -375,7 +350,18 @@ pub fn march_isobands_with_limits(
     Ok(out)
 }
 
-type ClosedRingWithArea = (Vec<[f64; 2]>, f64);
+/// A closed ring traced in both spaces: `world` and `grid` (Y-down `(col, row)` index space)
+/// coordinates, with `area2 = 2 * grid area` (`> 0` exterior, `< 0` hole).
+pub(crate) struct TracedRing {
+    pub(crate) world: Vec<[f64; 2]>,
+    pub(crate) grid: Vec<[f64; 2]>,
+    pub(crate) area2: f64,
+    /// Rounding-error bound of `area2` (see [`area_noise`]).
+    pub(crate) noise: f64,
+    /// `false` if the ring is real in grid space but collapses at world-coordinate precision:
+    /// it still takes part in nesting (a hidden exterior swallows its holes) but is not output.
+    pub(crate) visible: bool,
+}
 
 /// Trace closed directed loops from half-edges, breaking ties at pinch corners via rightmost turn
 /// (smallest CCW angle from incoming back-vector in `(col, row)` Y-down space).
@@ -383,7 +369,7 @@ fn trace_closed_rings(
     segs: &[DirSeg],
     out_adj: &HashMap<TopoVertex, Vec<usize>>,
     budget: &mut Budget,
-) -> Result<Vec<ClosedRingWithArea>, String> {
+) -> Result<Vec<TracedRing>, Error> {
     let mut visited = vec![false; segs.len()];
     let mut rings = Vec::new();
 
@@ -424,15 +410,81 @@ fn trace_closed_rings(
 
         if cur_v == start_v && pts.len() >= 3 {
             let g_area2 = shoelace_2x_f64(&g_pts);
-            if g_area2.abs() > 1e-18 {
+            let g_noise = area_noise(&g_pts, grid_magnitude(&g_pts));
+            if g_area2.abs() > g_noise {
+                // North-up affine (`step_x > 0`, `step_y < 0`) flips orientation.
+                let w_area2 = shoelace_2x_f64(&pts);
+                let visible = w_area2 * g_area2 < 0.0
+                    && w_area2.abs() > area_noise(&pts, grid_magnitude(&pts));
                 pts.push(pts[0]);
+                g_pts.push(g_pts[0]);
                 budget.charge_vertices(1)?;
-                rings.push((pts, g_area2));
+                rings.push(TracedRing {
+                    world: pts,
+                    grid: g_pts,
+                    area2: g_area2,
+                    noise: g_noise,
+                    visible,
+                });
             }
         }
     }
 
     Ok(rings)
+}
+
+/// Error bound of [`shoelace_2x_f64`] on `ring` when every coordinate carries a rounding
+/// error of up to `eps * magnitude`: `4 * n * eps * L * (magnitude + L)`, where `L` is the
+/// largest offset from `ring[0]` (the shoelace sum is taken relative to `ring[0]`).
+///
+/// When a band is narrower than the coordinate resolution its two boundaries round onto the
+/// same points and tracing yields zero-width, out-and-back rings. Their exact area is zero, so
+/// any computed area within this bound is noise and its sign (exterior vs hole) meaningless.
+pub(crate) fn area_noise(ring: &[[f64; 2]], magnitude: f64) -> f64 {
+    let [x0, y0] = ring[0];
+    let l = ring.iter().fold(0.0_f64, |m, &[x, y]| {
+        m.max((x - x0).abs()).max((y - y0).abs())
+    });
+    4.0 * ring.len() as f64 * f64::EPSILON * l * (magnitude + l)
+}
+
+/// Largest absolute coordinate of `ring` (the scale of its rounding error).
+fn grid_magnitude(ring: &[[f64; 2]]) -> f64 {
+    ring.iter()
+        .fold(0.0_f64, |m, &[x, y]| m.max(x.abs()).max(y.abs()))
+}
+
+/// A point strictly inside closed `ring`, as far from its boundary as a single scanline
+/// allows: the midpoint of the widest inside interval on the horizontal line halfway across
+/// the largest gap between vertex `y` values.
+///
+/// Unlike a point on the boundary, this stays well-conditioned when another ring runs
+/// within rounding distance of `ring` (a band narrower than the coordinate resolution).
+fn interior_point(ring: &[[f64; 2]]) -> [f64; 2] {
+    let mut ys: Vec<f64> = ring.iter().map(|p| p[1]).collect();
+    ys.sort_by(f64::total_cmp);
+    ys.dedup();
+    let y = ys
+        .windows(2)
+        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+        .map_or(ys[0], |w| 0.5 * (w[0] + w[1]));
+    let mut xs: Vec<f64> = ring
+        .windows(2)
+        .filter(|e| (e[0][1] > y) != (e[1][1] > y))
+        .map(|e| {
+            let ([xi, yi], [xj, yj]) = (e[0], e[1]);
+            xi + (y - yi) * (xj - xi) / (yj - yi)
+        })
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    // Crossings alternate entering / leaving the ring: pairs are the inside intervals.
+    let x = xs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+        .map_or(ring[0][0], |w| 0.5 * (w[0] + w[1]));
+    [x, y]
 }
 
 #[inline]
@@ -460,61 +512,68 @@ pub(crate) fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
     inside
 }
 
-/// Group closed rings with `(pts, grid_y_down_area2)` (`> 0` exterior, `< 0` hole) into
-/// `[exterior, hole1, ...]` polygons, assigning each hole to its smallest enclosing exterior.
-pub(crate) fn nest_rings(rings: Vec<(Vec<[f64; 2]>, f64)>) -> Vec<Vec<Vec<[f64; 2]>>> {
-    let mut exteriors: Vec<(Vec<[f64; 2]>, f64, [f64; 4])> = Vec::new();
-    let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+/// Group traced rings into polygons, assigning each hole to its smallest enclosing exterior.
+///
+/// Containment is decided in grid index space, so nesting does not depend on the world
+/// affine: a hole belongs to the smallest exterior that contains a point strictly inside the
+/// hole and is at least as large as the hole (up to rounding), which rules out islands lying
+/// inside the hole itself. Hidden rings (see [`TracedRing::visible`]) nest normally and are
+/// then left out. Every ring is closed (`first == last`, at least 4 points). A hole without an
+/// enclosing exterior is an internal tracing bug and is reported, never silently dropped.
+pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> {
+    let mut exteriors: Vec<(Polygon, TracedRing, [f64; 4])> = Vec::new();
+    let mut holes: Vec<TracedRing> = Vec::new();
 
-    for (ring, area2) in rings {
-        if area2 > 0.0 {
-            let mut minx = f64::INFINITY;
-            let mut miny = f64::INFINITY;
-            let mut maxx = f64::NEG_INFINITY;
-            let mut maxy = f64::NEG_INFINITY;
-            for &[x, y] in &ring {
-                minx = minx.min(x);
-                miny = miny.min(y);
-                maxx = maxx.max(x);
-                maxy = maxy.max(y);
-            }
-            exteriors.push((ring, area2, [minx, miny, maxx, maxy]));
+    for mut ring in rings {
+        debug_assert!(ring.world.len() >= 4 && ring.world.first() == ring.world.last());
+        debug_assert!(ring.grid.len() == ring.world.len() && ring.grid.first() == ring.grid.last());
+        if ring.area2 > 0.0 {
+            let bbox = ring.grid.iter().fold(
+                [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ],
+                |[a, b, c, d], &[x, y]| [a.min(x), b.min(y), c.max(x), d.max(y)],
+            );
+            let polygon = Polygon {
+                exterior: std::mem::take(&mut ring.world),
+                holes: Vec::new(),
+            };
+            exteriors.push((polygon, ring, bbox));
         } else {
             holes.push(ring);
         }
     }
 
     // Sort exteriors ascending by area so each hole matches the tightest enclosing island first.
-    exteriors.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = exteriors
-        .iter()
-        .map(|(ext, _, _)| vec![ext.clone()])
-        .collect();
+    exteriors.sort_by(|a, b| a.1.area2.total_cmp(&b.1.area2));
 
     for hole in holes {
-        if hole.len() < 4 {
-            continue;
-        }
-        // Test edge midpoint so shared pinch corners never cause boundary ambiguity.
-        let test_pt = [
-            0.5 * (hole[0][0] + hole[1][0]),
-            0.5 * (hole[0][1] + hole[1][1]),
-        ];
-        for (idx, (ext, _, bbox)) in exteriors.iter().enumerate() {
-            if test_pt[0] >= bbox[0]
-                && test_pt[0] <= bbox[2]
-                && test_pt[1] >= bbox[1]
-                && test_pt[1] <= bbox[3]
-                && point_in_ring_2d(test_pt, ext)
-            {
-                polygons[idx].push(hole);
-                break;
-            }
+        let [x, y] = interior_point(&hole.grid);
+        let min_area2 = -hole.area2 - hole.noise;
+        let owner = exteriors.iter_mut().find(|(_, ext, bbox)| {
+            ext.area2 + ext.noise >= min_area2
+                && x >= bbox[0]
+                && x <= bbox[2]
+                && y >= bbox[1]
+                && y <= bbox[3]
+                && point_in_ring_2d([x, y], &ext.grid)
+        });
+        let Some((poly, ..)) = owner else {
+            return Err(Error::Topology("hole has no enclosing exterior ring"));
+        };
+        if hole.visible {
+            poly.holes.push(hole.world);
         }
     }
 
-    polygons
+    // Hidden exteriors take their holes with them.
+    Ok(exteriors
+        .into_iter()
+        .filter_map(|(poly, ext, _)| ext.visible.then_some(poly))
+        .collect())
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Pure-Rust discrete raster polygonization (`polygonize_grid`, #788).
+//! Discrete raster polygonization.
 //!
 //! Traces exact orthogonal pixel-corner grid edges (no diagonal marching-squares bevels),
 //! merges collinear run-length boundaries, excludes non-finite/nodata pixels, and nests
@@ -6,59 +6,26 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::contours::{Budget, ContourGrid, ExtractLimits};
-use super::isobands::nest_rings;
 use crate::geom::shoelace_2x_i128;
+use crate::grid::Raster;
+use crate::isobands::{TracedRing, nest_rings};
+use crate::limits::Budget;
+use crate::{ClassPolygons, Error, Limits};
 
-/// Extracted polygon collection for a single discrete raster class value.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PolygonizedClass {
-    /// Discrete class ID (finite pixel value rounded to `i64`).
-    pub value: i64,
-    /// Polygons `[exterior, hole1, hole2, ...]`; every ring is closed (`first == last`).
-    pub polygons: Vec<Vec<Vec<[f64; 2]>>>,
-}
-
-/// Polygonize discrete/integer pixel values in `grid` along exact pixel-corner grid edges.
+/// Polygonize the pixel classes of `grid` (origin at the `(0, 0)` pixel corner) along exact
+/// pixel-corner edges.
 ///
-/// Non-finite (`NaN` / `±inf`) cells are treated as nodata and excluded. Finite values are
-/// rounded to `i64` class IDs and returned sorted ascending by `value`.
-/// Passing `max_vertices == 0` disables the vertex cap (unlimited). The directed pixel-edge
-/// budget is derived via [`ExtractLimits::from_max_vertices`]
-/// (`max_vertices * DEFAULT_EDGES_PER_VERTEX`); use [`polygonize_grid_with_limits`] to set it
-/// explicitly.
-pub fn polygonize_grid(
-    grid: &ContourGrid,
-    max_vertices: usize,
-) -> Result<Vec<PolygonizedClass>, String> {
-    polygonize_grid_with_limits(grid, ExtractLimits::from_max_vertices(max_vertices))
-}
-
-/// [`polygonize_grid`] with explicit vertex and directed pixel-edge caps.
-///
-/// Directed pixel-corner edges are charged against `limits.max_edges` while they are collected,
+/// Directed pixel-corner edges are charged against the edge budget while they are collected,
 /// so adversarial rasters (e.g. a checkerboard, four edges per pixel) fail with bounded peak
 /// memory instead of materializing the full edge graph before the vertex cap is checked.
-pub fn polygonize_grid_with_limits(
-    grid: &ContourGrid,
-    limits: ExtractLimits,
-) -> Result<Vec<PolygonizedClass>, String> {
-    grid.validate_backing_slice(0)?;
+pub(crate) fn polygonize(grid: &Raster<'_>, limits: Limits) -> Result<Vec<ClassPolygons>, Error> {
+    // Construction guarantees a non-empty grid whose corners (`0..=w`, `0..=h`) fit `i32`.
     let w = grid.width;
     let h = grid.height;
-    if w == 0 || h == 0 {
-        return Ok(Vec::new());
-    }
-    // Pixel-corner coordinates (`0..=w`, `0..=h`) are traced as `i32` for exact shoelace areas.
-    if i32::try_from(w).is_err() || i32::try_from(h).is_err() {
-        return Err(format!(
-            "polygonize grid dimensions {w}x{h} exceed the i32 corner index range"
-        ));
-    }
-    let mut budget = Budget::new(limits, "polygonize", false);
+    let mut budget = Budget::new(limits, false);
 
     let mut classes: Vec<Option<i64>> = Vec::with_capacity(w * h);
-    for &v in &grid.values {
+    for &v in grid.values.iter() {
         if v.is_finite() && v >= (i64::MIN as f64) && v < -(i64::MIN as f64) {
             classes.push(Some(v.round() as i64));
         } else {
@@ -98,13 +65,6 @@ pub fn polygonize_grid_with_limits(
         }
     }
 
-    let corner_xy = |gc: u32, gr: u32| -> [f64; 2] {
-        [
-            grid.origin_x + (f64::from(gc) - 0.5) * grid.step_x,
-            grid.origin_y + (f64::from(gr) - 0.5) * grid.step_y,
-        ]
-    };
-
     let mut out = Vec::with_capacity(by_class.len());
 
     for (cls, edges) in by_class {
@@ -117,9 +77,9 @@ pub fn polygonize_grid_with_limits(
         }
 
         let mut visited = vec![false; edges.len()];
-        let mut raw_rings: Vec<(Vec<[f64; 2]>, f64)> = Vec::new();
+        let mut raw_rings: Vec<TracedRing> = Vec::new();
 
-        let mut emit_cycle = |corner_loop: &[[u32; 2]]| -> Result<(), String> {
+        let mut emit_cycle = |corner_loop: &[[u32; 2]]| -> Result<(), Error> {
             // Merge collinear vertices along straight orthogonal pixel runs.
             let n = corner_loop.len();
             let mut simplified: Vec<[i32; 2]> = Vec::with_capacity(n);
@@ -145,12 +105,18 @@ pub fn polygonize_grid_with_limits(
 
             budget.charge_vertices(simplified.len() + 1)?;
 
-            let mut world_ring: Vec<[f64; 2]> = simplified
-                .iter()
-                .map(|&[gc, gr]| corner_xy(gc as u32, gr as u32))
-                .collect();
-            world_ring.push(world_ring[0]);
-            raw_rings.push((world_ring, area2 as f64));
+            let closed = || simplified.iter().chain(&simplified[..1]);
+            raw_rings.push(TracedRing {
+                world: closed()
+                    .map(|&[gc, gr]| grid.node_xy(gc as usize, gr as usize))
+                    .collect(),
+                grid: closed().map(|p| p.map(f64::from)).collect(),
+                area2: area2 as f64,
+                // Integer corners: the area is exact.
+                noise: 0.0,
+                // Monotone per-axis maps preserve the orientation of orthogonal rings exactly.
+                visible: true,
+            });
             Ok(())
         };
 
@@ -209,10 +175,10 @@ pub fn polygonize_grid_with_limits(
             emit_cycle(&corner_loop)?;
         }
 
-        let polygons = nest_rings(raw_rings);
+        let polygons = nest_rings(raw_rings)?;
         if !polygons.is_empty() {
-            out.push(PolygonizedClass {
-                value: cls,
+            out.push(ClassPolygons {
+                class: cls,
                 polygons,
             });
         }

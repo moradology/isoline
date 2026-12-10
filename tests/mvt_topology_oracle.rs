@@ -5,14 +5,102 @@
 //!    two disjoint, positive-area CW exterior rings (not one degenerate self-touching ring
 //!    retracing the clip edge).
 //! 2. Round-tripping an 8x8 categorical grid with holes, nested islands, border shapes, and
-//!    nodata through `polygonize_grid` -> `encode_polygons_mvt` -> MVT command decoding ->
-//!    independent point-in-ring rasterization recovers the exact class and multiplicity 1 at
-//!    every cell center.
+//!    nodata through `CellGrid::polygonize` -> `mvt::Layer::push_polygons` -> `encode_tile`
+//!    -> independent protobuf and command decoding -> independent point-in-ring
+//!    rasterization recovers the exact class and multiplicity 1 at every cell center.
 
 #![cfg(feature = "mvt")]
-use isoline::contours::ContourGrid;
-use isoline::mvt::{encode_polygons_mvt, shoelace_2x_i64};
-use isoline::polygonize::polygonize_grid;
+use isoline::mvt::{Layer, encode_tile};
+use isoline::{CellGrid, Limits, Polygon};
+
+fn read_varint(bytes: &[u8], pos: &mut usize) -> u64 {
+    let mut val = 0u64;
+    for shift in (0..64).step_by(7) {
+        let b = bytes[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7F) << shift;
+        if b & 0x80 == 0 {
+            return val;
+        }
+    }
+    panic!("varint too long");
+}
+
+/// Iterate `(field, wire_type, payload)` of a protobuf message (varint and length-delimited
+/// fields only, which is all MVT tiles without doubles contain).
+fn fields(bytes: &[u8]) -> Vec<(u64, u64, &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let tag = read_varint(bytes, &mut pos);
+        let start = pos;
+        match tag & 7 {
+            0 => {
+                read_varint(bytes, &mut pos);
+                out.push((tag >> 3, 0, &bytes[start..pos]));
+            }
+            2 => {
+                let len = read_varint(bytes, &mut pos) as usize;
+                out.push((tag >> 3, 2, &bytes[pos..pos + len]));
+                pos += len;
+            }
+            other => panic!("unexpected wire type {other}"),
+        }
+    }
+    out
+}
+
+/// Encode `[exterior, holes...]` polygons as one feature of an `extent` / `buffer` layer and
+/// return that feature's raw geometry command stream (empty if nothing survived clipping).
+fn encode_polys(polys: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer: u32) -> Vec<u32> {
+    let polys: Vec<Polygon> = polys
+        .iter()
+        .map(|rings| Polygon {
+            exterior: rings[0].clone(),
+            holes: rings[1..].to_vec(),
+        })
+        .collect();
+    let mut layer = Layer::with_extent("oracle", extent, buffer).unwrap();
+    if !layer.push_polygons(None, &polys, []) {
+        return Vec::new();
+    }
+    let tile = encode_tile(&[layer]).unwrap();
+    let [(3, 2, layer_bytes)] = fields(&tile)[..] else {
+        panic!("tile must hold exactly one layer");
+    };
+    let features: Vec<&[u8]> = fields(layer_bytes)
+        .into_iter()
+        .filter(|f| f.0 == 2)
+        .map(|f| f.2)
+        .collect();
+    let [feature] = features[..] else {
+        panic!("layer must hold exactly one feature");
+    };
+    let mut geometry = Vec::new();
+    for (field, _, payload) in fields(feature) {
+        if field == 3 {
+            assert_eq!(payload, [3], "feature type must be POLYGON");
+        }
+        if field == 4 {
+            let mut pos = 0;
+            while pos < payload.len() {
+                geometry.push(read_varint(payload, &mut pos) as u32);
+            }
+        }
+    }
+    geometry
+}
+
+/// Signed `2 * area` (shoelace), `> 0` for CW rings in Y-down tile space.
+fn shoelace_2x_i64(ring: &[[i32; 2]]) -> i64 {
+    let n = ring.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            i64::from(a[0]) * i64::from(b[1]) - i64::from(b[0]) * i64::from(a[1])
+        })
+        .sum()
+}
 
 fn unzigzag(n: u32) -> i32 {
     ((n >> 1) as i32) ^ -((n & 1) as i32)
@@ -120,7 +208,7 @@ fn mvt_clipping_concave_u_polygon_splits_into_two_disjoint_exteriors() {
         [1.0, 6.0],
         [1.0, -2.0],
     ];
-    let cmds = encode_polygons_mvt(&[vec![u_ring]], 8, 0);
+    let cmds = encode_polys(&[vec![u_ring]], 8, 0);
     let rings = decode_mvt_polygon_rings(&cmds);
 
     assert_eq!(
@@ -159,7 +247,7 @@ fn mvt_clipping_point_contact_pinch_and_boundary_touching_hole_rotation_invarian
         [1.0, 6.0],
         [1.0, -2.0],
     ];
-    let pinch_cmds = encode_polygons_mvt(&[vec![pinch]], 8, 0);
+    let pinch_cmds = encode_polys(&[vec![pinch]], 8, 0);
     let pinch_rings = decode_mvt_polygon_rings(&pinch_cmds);
     assert_eq!(
         pinch_rings.len(),
@@ -189,12 +277,8 @@ fn mvt_clipping_point_contact_pinch_and_boundary_touching_hole_rotation_invarian
     let hole_v0 = vec![[5.0, 9.8], [6.0, 7.0], [4.0, 7.0], [5.0, 9.8]];
     let hole_v1 = vec![[6.0, 7.0], [4.0, 7.0], [5.0, 9.8], [6.0, 7.0]];
 
-    let rings_v0 = decode_mvt_polygon_rings(&encode_polygons_mvt(
-        &[vec![wide_u.clone(), hole_v0]],
-        16,
-        0,
-    ));
-    let rings_v1 = decode_mvt_polygon_rings(&encode_polygons_mvt(&[vec![wide_u, hole_v1]], 16, 0));
+    let rings_v0 = decode_mvt_polygon_rings(&encode_polys(&[vec![wide_u.clone(), hole_v0]], 16, 0));
+    let rings_v1 = decode_mvt_polygon_rings(&encode_polys(&[vec![wide_u, hole_v1]], 16, 0));
 
     let hole_count = |rs: &[Vec<[i32; 2]>]| rs.iter().filter(|r| shoelace_2x_i64(r) < 0).count();
     assert_eq!(
@@ -228,9 +312,8 @@ fn polygonize_to_mvt_roundtrip_recovers_exact_cells_holes_and_nested_islands() {
           n, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,   n,
           n,   n,   n,   n,   n,   n,   n,   n,
     ];
-    let grid =
-        ContourGrid::from_pixel_centers([0.0, 0.0, 8.0, 8.0], 8, 8, grid_vals.clone()).unwrap();
-    let classes = polygonize_grid(&grid, 0).unwrap();
+    let grid = CellGrid::new([0.0, 0.0, 8.0, 8.0], 8, 8, &grid_vals[..]).unwrap();
+    let classes = grid.polygonize(Limits::UNLIMITED).unwrap();
     assert_eq!(classes.len(), 3, "expected 3 discrete classes (1, 2, 3)");
 
     // Map polygonized world coords [0..8] (north-up y=8..0) to MVT Y-down [0..8].
@@ -240,15 +323,16 @@ fn polygonize_to_mvt_roundtrip_recovers_exact_cells_holes_and_nested_islands() {
             .polygons
             .iter()
             .map(|poly| {
-                poly.iter()
+                std::iter::once(&poly.exterior)
+                    .chain(&poly.holes)
                     .map(|ring| ring.iter().map(|&[x, y]| [x, 8.0 - y]).collect())
                     .collect()
             })
             .collect();
-        let cmds = encode_polygons_mvt(&tile_polys, 8, 0);
+        let cmds = encode_polys(&tile_polys, 8, 0);
         let rings = decode_mvt_polygon_rings(&cmds);
-        assert!(!rings.is_empty(), "class {} produced empty MVT", cls.value);
-        decoded_by_class.push((cls.value, rings));
+        assert!(!rings.is_empty(), "class {} produced empty MVT", cls.class);
+        decoded_by_class.push((cls.class, rings));
     }
 
     // Verify class 1 has at least 1 CW exterior AND 1 CCW hole.
@@ -329,7 +413,7 @@ fn mvt_u_clip_handles_over_100k_vertex_ring_without_shredding() {
     ext.push([50_000.0, -20.0]);
     ext.push([1000.0, -20.0]);
 
-    let cmds = encode_polygons_mvt(&[vec![ext]], extent, 0);
+    let cmds = encode_polys(&[vec![ext]], extent, 0);
     let rings = decode_mvt_polygon_rings(&cmds);
     assert_eq!(
         rings.len(),
@@ -365,7 +449,7 @@ fn mvt_u_clip_preserves_hole_whose_first_vertex_snaps_onto_arm_edge() {
             [1.6, 3.0],
         ],
     ];
-    let cmds = encode_polygons_mvt(&[poly], 8, 0);
+    let cmds = encode_polys(&[poly], 8, 0);
     let rings = decode_mvt_polygon_rings(&cmds);
     let exteriors: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
     let holes: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();
@@ -401,7 +485,7 @@ fn mvt_narrow_mouthed_bay_stays_open_as_hole_not_solid_exterior() {
         [2.0, 9.8],
         [2.0, -4.0],
     ]];
-    let cmds = encode_polygons_mvt(&[poly], 32, 0);
+    let cmds = encode_polys(&[poly], 32, 0);
     let rings = decode_mvt_polygon_rings(&cmds);
     let exteriors: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
     let holes: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();

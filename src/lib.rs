@@ -3,29 +3,67 @@
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-pub mod contours;
+mod contours;
+mod error;
 #[cfg(feature = "geo-types")]
 mod geo;
 mod geom;
-pub mod isobands;
+mod grid;
+mod isobands;
+mod limits;
 #[cfg(feature = "mvt")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mvt")))]
 pub mod mvt;
-pub mod polygonize;
+mod polygonize;
 #[cfg(feature = "mvt")]
 mod varint;
 
-pub use contours::{
-    ContourGrid, ContourLevel, DEFAULT_EDGES_PER_VERTEX, DEFAULT_MAX_CONTOUR_VERTICES,
-    ExtractLimits, GridError, march_contours, march_contours_with_limits,
-};
-pub use geom::{orient_ring_y_up, shoelace_2x_f64, shoelace_2x_i64, shoelace_2x_i128};
-pub use isobands::{IsobandLevel, march_isobands, march_isobands_with_limits};
-#[cfg(feature = "mvt")]
-pub use mvt::{
-    DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue,
-    encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt,
-};
-pub use polygonize::{PolygonizedClass, polygonize_grid, polygonize_grid_with_limits};
+pub use error::{Error, Resource};
+pub use grid::{CellGrid, GridError, NodeGrid};
+pub use limits::Limits;
+
+/// Isolines extracted at a single level by [`NodeGrid::contours`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contour {
+    /// Threshold this contour was extracted at.
+    pub level: f64,
+    /// Connected polylines `[[x, y], ...]` in world coordinates; closed loops satisfy
+    /// `first == last`. Lines ending at the grid edge or at nodata stay open.
+    pub lines: Vec<Vec<[f64; 2]>>,
+}
+
+/// Filled band `[lower, upper)` extracted by [`NodeGrid::isobands`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Isoband {
+    /// Inclusive lower threshold.
+    pub lower: f64,
+    /// Exclusive upper threshold.
+    pub upper: f64,
+    /// Disjoint polygons covering the band.
+    pub polygons: Vec<Polygon>,
+}
+
+/// All polygons of one discrete class, extracted by [`CellGrid::polygonize`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassPolygons {
+    /// Class ID (finite pixel value rounded to `i64`).
+    pub class: i64,
+    /// One polygon per 4-connected component of the class.
+    pub polygons: Vec<Polygon>,
+}
+
+/// A polygon with an exterior ring and zero or more holes.
+///
+/// Rings produced by this crate are closed (`first == last`). In north-up world coordinates
+/// exteriors are clockwise and holes counter-clockwise (the reverse of RFC 7946); the MVT
+/// encoder reorients rings itself, and accepts open or closed rings.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Polygon {
+    /// Outer boundary.
+    pub exterior: Vec<[f64; 2]>,
+    /// Inner boundaries, each lying inside `exterior`.
+    pub holes: Vec<Vec<[f64; 2]>>,
+}
 
 /// Choose the smallest positive turn from the backward edge in Y-down grid coordinates.
 fn take_rightmost_unvisited(

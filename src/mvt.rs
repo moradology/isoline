@@ -1,23 +1,47 @@
-//! Zero-dependency, `#![forbid(unsafe_code)]` Mapbox Vector Tile (MVT 2.1) protobuf wire encoder,
-//! Sutherland-Hodgman polygon clipper, Liang-Barsky polyline clipper, and integer-grid geometry sanitizer (#788).
+//! Mapbox Vector Tile (MVT 2.1) encoding, written directly as protobuf bytes with no
+//! protobuf dependency.
 //!
-//! Wire schema (MVT 2.1):
-//! - `Tile { repeated Layer layers = 3 }`
-//! - `Layer { required string name = 1; repeated Feature features = 2; repeated string keys = 3; repeated Value values = 4; optional uint32 extent = 5; required uint32 version = 15 }`
-//! - `Feature { optional uint64 id = 1; repeated uint32 tags = 2 [packed]; optional GeomType type = 3; repeated uint32 geometry = 4 [packed] }`
-//! - `Value { string_value = 1; float_value = 2; double_value = 3; int_value = 4; uint_value = 5; sint_value = 6; bool_value = 7 }`
+//! Build one [`Layer`] per output layer, push clipped line or polygon features into it, and
+//! serialize with [`encode_tile`]. Feature geometry is in tile space (Y-down, `[0, extent]`),
+//! clipped to the layer's buffer, quantized to integers, sanitized (no zero-length moves,
+//! spikes, or degenerate rings), and oriented as MVT 2.1 requires.
+//!
+//! ```
+//! use isoline::mvt::{Layer, Value, encode_tile};
+//!
+//! let mut layer = Layer::new("contours");
+//! let written = layer.push_lines(
+//!     Some(1),
+//!     &[vec![[0.0, 0.0], [4096.0, 4096.0]]],
+//!     [("elevation", Value::from(120.0))],
+//! );
+//! assert!(written);
+//! let tile: Vec<u8> = encode_tile(&[layer]).unwrap();
+//! assert!(!tile.is_empty());
+//! ```
+//
+// Wire schema (MVT 2.1):
+// - `Tile { repeated Layer layers = 3 }`
+// - `Layer { required string name = 1; repeated Feature features = 2; repeated string keys = 3;
+//   repeated Value values = 4; optional uint32 extent = 5; required uint32 version = 15 }`
+// - `Feature { optional uint64 id = 1; repeated uint32 tags = 2 [packed];
+//   optional GeomType type = 3; repeated uint32 geometry = 4 [packed] }`
+// - `Value { string_value = 1; float_value = 2; double_value = 3; int_value = 4;
+//   uint_value = 5; sint_value = 6; bool_value = 7 }`
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-pub use crate::geom::{orient_ring_y_up, shoelace_2x_f64, shoelace_2x_i64, shoelace_2x_i128};
+use crate::Polygon;
+use crate::geom::shoelace_2x_i128;
 use crate::varint::{encode_varint_u32, encode_varint_u64};
 
-/// Default MVT 2.1 layer coordinate extent (`0..=4096`).
-pub const DEFAULT_MVT_EXTENT: u32 = 4096;
+/// Default layer extent used by [`Layer::new`] (`[0, 4096]` tile units).
+pub const DEFAULT_EXTENT: u32 = 4096;
 
-/// Default clip buffer around `[0, 4096]` in MVT extent units (`64` units = `4` px at `tile_size = 256`).
-pub const DEFAULT_MVT_BUFFER: i32 = 64;
+/// Default clip buffer used by [`Layer::new`], in extent units (`64` units = `4` px at a
+/// 256 px tile).
+pub const DEFAULT_BUFFER: u32 = 64;
 
 const CMD_MOVE_TO: u32 = 1;
 const CMD_LINE_TO: u32 = 2;
@@ -27,21 +51,58 @@ const WIRE_VARINT: u32 = 0;
 const WIRE_64BIT: u32 = 1;
 const WIRE_LEN: u32 = 2;
 
+/// Error returned by [`Layer::with_extent`] and [`encode_tile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MvtError {
+    /// `extent` is zero, or `extent + buffer` exceeds `2^30 - 1` (the largest coordinate
+    /// whose deltas are guaranteed to fit the MVT `i32` parameter encoding).
+    InvalidExtent {
+        /// Requested extent.
+        extent: u32,
+        /// Requested buffer.
+        buffer: u32,
+    },
+    /// A layer has an empty name (MVT 2.1 requires one).
+    EmptyLayerName,
+    /// Two layers in one tile share a name (MVT 2.1 forbids this).
+    DuplicateLayerName {
+        /// The repeated name.
+        name: String,
+    },
+}
+
+impl std::fmt::Display for MvtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidExtent { extent, buffer } => write!(
+                f,
+                "MVT extent {extent} with buffer {buffer} must be nonzero and extent + buffer <= {MVT_COORD_LIMIT}"
+            ),
+            Self::EmptyLayerName => f.write_str("MVT layer name must not be empty"),
+            Self::DuplicateLayerName { name } => {
+                write!(f, "MVT tile contains more than one layer named {name:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MvtError {}
+
 /// MVT 2.1 feature geometry type (`Feature.type = 3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub enum GeomType {
-    /// `POINT` (`1`).
-    Point = 1,
+pub(crate) enum GeomType {
     /// `LINESTRING` (`2`).
     LineString = 2,
     /// `POLYGON` (`3`).
     Polygon = 3,
 }
 
-/// Property value encodable into MVT `Layer.values`.
+/// Feature property value (`Layer.values`).
 #[derive(Debug, Clone, PartialEq)]
-pub enum MvtValue {
+#[non_exhaustive]
+pub enum Value {
     /// `string_value` (field 1).
     String(String),
     /// `double_value` (field 3).
@@ -56,6 +117,36 @@ pub enum MvtValue {
     Bool(bool),
 }
 
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_owned())
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Self {
+        Self::Double(v)
+    }
+}
+
+impl From<u64> for Value {
+    fn from(v: u64) -> Self {
+        Self::Uint(v)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ValueKey {
     String(String),
@@ -66,7 +157,7 @@ enum ValueKey {
     Bool(bool),
 }
 
-impl MvtValue {
+impl Value {
     fn key(&self) -> ValueKey {
         match self {
             Self::String(s) => ValueKey::String(s.clone()),
@@ -114,40 +205,63 @@ impl MvtValue {
 
 /// A single encoded MVT 2.1 `Feature`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MvtFeature {
+pub(crate) struct Feature {
     /// Optional feature ID (`Feature.id = 1`).
-    pub id: Option<u64>,
+    pub(crate) id: Option<u64>,
     /// Alternating `[key_index, value_index, ...]` into the layer's `keys` / `values` tables.
-    pub tags: Vec<u32>,
+    pub(crate) tags: Vec<u32>,
     /// Geometry type (`Feature.type = 3`).
-    pub geom_type: GeomType,
+    pub(crate) geom_type: GeomType,
     /// Packed MVT command/parameter integer stream (`Feature.geometry = 4`).
-    pub geometry: Vec<u32>,
+    pub(crate) geometry: Vec<u32>,
 }
 
-/// Builder for a single MVT 2.1 `Layer` with deduplicated `keys` and `values` tables.
-#[derive(Debug, Clone)]
-pub struct MvtLayer {
-    /// Layer name (`Layer.name = 1`).
-    pub name: String,
-    /// Coordinate extent of the tile square (`Layer.extent = 5`, typically `4096`).
-    pub extent: u32,
-    /// Interned property keys (`Layer.keys = 3`); prefer [`Self::intern_key`] over editing.
-    pub keys: Vec<String>,
-    /// Interned property values (`Layer.values = 4`); prefer [`Self::intern_value`].
-    pub values: Vec<MvtValue>,
-    /// Encoded features (`Layer.features = 2`).
-    pub features: Vec<MvtFeature>,
+/// One MVT 2.1 layer: a name, a fixed extent and clip buffer, interned property tables, and
+/// encoded features.
+///
+/// Extent and buffer are fixed at construction because changing them after the first feature
+/// would invalidate already-quantized geometry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    name: String,
+    extent: u32,
+    buffer: u32,
+    keys: Vec<String>,
+    values: Vec<Value>,
+    features: Vec<Feature>,
     key_index: HashMap<String, u32>,
     value_index: HashMap<ValueKey, u32>,
 }
 
-impl MvtLayer {
-    /// Create an empty MVT 2.1 layer (`version = 2`, given `extent`).
-    pub fn new(name: impl Into<String>, extent: u32) -> Self {
+impl Layer {
+    /// Empty layer with extent [`DEFAULT_EXTENT`] and buffer [`DEFAULT_BUFFER`].
+    pub fn new(name: impl Into<String>) -> Self {
+        Self::unchecked(name.into(), DEFAULT_EXTENT, DEFAULT_BUFFER)
+    }
+
+    /// Empty layer with a custom `extent` (tile coordinates span `[0, extent]`) and clip
+    /// `buffer` (geometry is kept within `[-buffer, extent + buffer]`).
+    ///
+    /// # Errors
+    ///
+    /// [`MvtError::InvalidExtent`] if `extent == 0` or `extent + buffer > 2^30 - 1`.
+    pub fn with_extent(
+        name: impl Into<String>,
+        extent: u32,
+        buffer: u32,
+    ) -> Result<Self, MvtError> {
+        let limit = MVT_COORD_LIMIT as u64;
+        if extent == 0 || u64::from(extent) + u64::from(buffer) > limit {
+            return Err(MvtError::InvalidExtent { extent, buffer });
+        }
+        Ok(Self::unchecked(name.into(), extent, buffer))
+    }
+
+    fn unchecked(name: String, extent: u32, buffer: u32) -> Self {
         Self {
-            name: name.into(),
+            name,
             extent,
+            buffer,
             keys: Vec::new(),
             values: Vec::new(),
             features: Vec::new(),
@@ -156,8 +270,72 @@ impl MvtLayer {
         }
     }
 
-    /// Intern a key string into `Layer.keys` and return its index.
-    pub fn intern_key(&mut self, key: &str) -> u32 {
+    /// Layer name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Tile extent (coordinates span `[0, extent]`).
+    pub fn extent(&self) -> u32 {
+        self.extent
+    }
+
+    /// Clip buffer around `[0, extent]`, in extent units.
+    pub fn buffer(&self) -> u32 {
+        self.buffer
+    }
+
+    /// Number of features written so far.
+    pub fn len(&self) -> usize {
+        self.features.len()
+    }
+
+    /// Whether no feature has been written.
+    pub fn is_empty(&self) -> bool {
+        self.features.is_empty()
+    }
+
+    /// Append a multi-linestring feature.
+    ///
+    /// `lines` are in tile space (Y-down, `[0, extent]`); they are clipped to the buffer,
+    /// quantized, and sanitized. Non-finite vertices split a line. If a property key repeats,
+    /// the last value wins.
+    ///
+    /// Returns `false` (and writes nothing) if no geometry survives clipping.
+    pub fn push_lines<'p>(
+        &mut self,
+        id: Option<u64>,
+        lines: &[Vec<[f64; 2]>],
+        props: impl IntoIterator<Item = (&'p str, Value)>,
+    ) -> bool {
+        let geom = encode_lines(lines, self.extent, self.buffer_i32());
+        self.push_feature(id, GeomType::LineString, geom, props)
+    }
+
+    /// Append a multi-polygon feature.
+    ///
+    /// Rings are in tile space (Y-down, `[0, extent]`) and may be open or closed; they are
+    /// clipped to the buffer, quantized, sanitized, and oriented (clockwise exteriors,
+    /// counter-clockwise holes in Y-down). Non-finite vertices are dropped. If a property
+    /// key repeats, the last value wins.
+    ///
+    /// Returns `false` (and writes nothing) if no geometry survives clipping.
+    pub fn push_polygons<'p>(
+        &mut self,
+        id: Option<u64>,
+        polygons: &[Polygon],
+        props: impl IntoIterator<Item = (&'p str, Value)>,
+    ) -> bool {
+        let geom = encode_polygons(polygons, self.extent, self.buffer_i32());
+        self.push_feature(id, GeomType::Polygon, geom, props)
+    }
+
+    fn buffer_i32(&self) -> i32 {
+        // Construction guarantees `buffer <= 2^30 - 1`.
+        i32::try_from(self.buffer).unwrap_or(MVT_COORD_LIMIT)
+    }
+
+    fn intern_key(&mut self, key: &str) -> u32 {
         if let Some(&idx) = self.key_index.get(key) {
             return idx;
         }
@@ -168,8 +346,7 @@ impl MvtLayer {
         idx
     }
 
-    /// Intern a property value into `Layer.values` and return its index.
-    pub fn intern_value(&mut self, val: MvtValue) -> u32 {
+    fn intern_value(&mut self, val: Value) -> u32 {
         let vk = val.key();
         if let Some(&idx) = self.value_index.get(&vk) {
             return idx;
@@ -180,63 +357,38 @@ impl MvtLayer {
         idx
     }
 
-    /// Append a pre-encoded feature with property `(key, value)` pairs.
-    pub fn add_feature(
+    fn push_feature<'p>(
         &mut self,
         id: Option<u64>,
         geom_type: GeomType,
         geometry: Vec<u32>,
-        props: &[(&str, MvtValue)],
-    ) {
+        props: impl IntoIterator<Item = (&'p str, Value)>,
+    ) -> bool {
         if geometry.is_empty() {
-            return;
+            return false;
         }
-        let mut tags = Vec::with_capacity(props.len() * 2);
+        let mut pairs: Vec<[u32; 2]> = Vec::new();
         for (k, v) in props {
             let ki = self.intern_key(k);
-            let vi = self.intern_value(v.clone());
-            tags.push(ki);
-            tags.push(vi);
+            let vi = self.intern_value(v);
+            // MVT 2.1 §4.4: a key may appear at most once per feature.
+            match pairs.iter_mut().find(|pair| pair[0] == ki) {
+                Some(pair) => pair[1] = vi,
+                None => pairs.push([ki, vi]),
+            }
         }
-        self.features.push(MvtFeature {
+        let tags = pairs.into_iter().flatten().collect();
+        self.features.push(Feature {
             id,
             tags,
             geom_type,
             geometry,
         });
-    }
-
-    /// Quantize, clip, sanitize, and append a multi-polyline feature (`GeomType::LineString`).
-    pub fn add_lines_clipped(
-        &mut self,
-        id: Option<u64>,
-        lines: &[Vec<[f64; 2]>],
-        buffer: i32,
-        props: &[(&str, MvtValue)],
-    ) {
-        let geom = encode_lines_mvt(lines, self.extent, buffer);
-        if !geom.is_empty() {
-            self.add_feature(id, GeomType::LineString, geom, props);
-        }
-    }
-
-    /// Quantize, clip, sanitize, orient (MVT 2.1 CW exterior / CCW hole in Y-down), and append
-    /// a multi-polygon feature (`GeomType::Polygon`). Each polygon is `[exterior, hole1, ...]`.
-    pub fn add_polygons_clipped(
-        &mut self,
-        id: Option<u64>,
-        polygons: &[Vec<Vec<[f64; 2]>>],
-        buffer: i32,
-        props: &[(&str, MvtValue)],
-    ) {
-        let geom = encode_polygons_mvt(polygons, self.extent, buffer);
-        if !geom.is_empty() {
-            self.add_feature(id, GeomType::Polygon, geom, props);
-        }
+        true
     }
 
     /// Serialize this `Layer` as raw protobuf message bytes (without outer `Tile.layers` field tag).
-    pub fn encode_bytes(&self) -> Vec<u8> {
+    fn encode_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         // Layer.version = 15 (required uint32, MVT 2.1 => 2)
         encode_tag(15, WIRE_VARINT, &mut out);
@@ -308,8 +460,24 @@ impl MvtLayer {
     }
 }
 
-/// Encode one or more [`MvtLayer`]s into a complete MVT 2.1 `Tile` protobuf payload.
-pub fn encode_mvt_tile(layers: &[MvtLayer]) -> Vec<u8> {
+/// Encode `layers` into a complete MVT 2.1 `Tile` protobuf payload.
+///
+/// # Errors
+///
+/// [`MvtError::EmptyLayerName`] or [`MvtError::DuplicateLayerName`]; MVT 2.1 requires every
+/// layer in a tile to have a unique, non-empty name.
+pub fn encode_tile(layers: &[Layer]) -> Result<Vec<u8>, MvtError> {
+    let mut names = HashSet::with_capacity(layers.len());
+    for layer in layers {
+        if layer.name.is_empty() {
+            return Err(MvtError::EmptyLayerName);
+        }
+        if !names.insert(layer.name.as_str()) {
+            return Err(MvtError::DuplicateLayerName {
+                name: layer.name.clone(),
+            });
+        }
+    }
     let mut out = Vec::with_capacity(512);
     for layer in layers {
         let layer_bytes = layer.encode_bytes();
@@ -318,7 +486,7 @@ pub fn encode_mvt_tile(layers: &[MvtLayer]) -> Vec<u8> {
         encode_varint_u64(layer_bytes.len() as u64, &mut out);
         out.extend_from_slice(&layer_bytes);
     }
-    out
+    Ok(out)
 }
 
 #[inline(always)]
@@ -526,8 +694,8 @@ impl ClipEdge {
 }
 
 /// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`.
-/// Returns an open ring (without duplicate closing vertex), or empty if clipped away.
-pub fn sutherland_hodgman_clip_ring(
+/// Accepts open or closed rings; returns an open ring, or empty if clipped away.
+fn sutherland_hodgman_clip_ring(
     ring: &[[f64; 2]],
     min_x: f64,
     min_y: f64,
@@ -649,7 +817,7 @@ pub(crate) fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
 /// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
 /// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values. Non-finite
 /// vertices split the line.
-pub fn encode_lines_mvt(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Vec<u32> {
+pub(crate) fn encode_lines(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
     let mut cx = 0i32;
@@ -698,15 +866,16 @@ pub fn encode_lines_mvt(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Ve
 /// The clip window is additionally clamped to `±(2^30 - 1)` so every encoded delta fits the
 /// MVT `i32` parameter encoding even for extreme `extent` / `buffer` values. Non-finite
 /// vertices are dropped.
-pub fn encode_polygons_mvt(polygons: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer: i32) -> Vec<u32> {
+pub(crate) fn encode_polygons(polygons: &[Polygon], extent: u32, buffer: i32) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
 
     for poly in polygons {
-        let mut rings = Vec::with_capacity(poly.len());
-        for (i, raw) in poly.iter().enumerate() {
+        let mut rings = Vec::with_capacity(1 + poly.holes.len());
+        let all_rings = std::iter::once(&poly.exterior).chain(&poly.holes);
+        for (i, raw) in all_rings.enumerate() {
             let finite: Cow<'_, [[f64; 2]]> = if raw.iter().all(|&p| is_finite_point(p)) {
                 Cow::Borrowed(raw)
             } else {

@@ -1,5 +1,17 @@
 use super::*;
 
+/// Encode `[exterior, holes...]` ring lists through the internal polygon encoder.
+fn encode_polys(polys: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer: i32) -> Vec<u32> {
+    let polys: Vec<Polygon> = polys
+        .iter()
+        .map(|rings| Polygon {
+            exterior: rings[0].clone(),
+            holes: rings[1..].to_vec(),
+        })
+        .collect();
+    encode_polygons(&polys, extent, buffer)
+}
+
 fn decode_varint(bytes: &[u8], pos: &mut usize) -> u64 {
     let mut val = 0u64;
     let mut shift = 0u32;
@@ -32,7 +44,7 @@ struct DecodedLayer {
     name: String,
     extent: u32,
     keys: Vec<String>,
-    values: Vec<MvtValue>,
+    values: Vec<Value>,
     features: Vec<DecodedFeature>,
 }
 
@@ -129,26 +141,26 @@ fn decode_feature(bytes: &[u8]) -> DecodedFeature {
     f
 }
 
-fn decode_value(bytes: &[u8]) -> MvtValue {
+fn decode_value(bytes: &[u8]) -> Value {
     let mut pos = 0;
     let tag = decode_varint(bytes, &mut pos) as u32;
     match (tag >> 3, tag & 0x7) {
         (1, 2) => {
             let l = decode_varint(bytes, &mut pos) as usize;
-            MvtValue::String(String::from_utf8(bytes[pos..pos + l].to_vec()).unwrap())
+            Value::String(String::from_utf8(bytes[pos..pos + l].to_vec()).unwrap())
         }
         (3, 1) => {
             let raw: [u8; 8] = bytes[pos..pos + 8].try_into().unwrap();
-            MvtValue::Double(f64::from_le_bytes(raw))
+            Value::Double(f64::from_le_bytes(raw))
         }
-        (4, 0) => MvtValue::Int(decode_varint(bytes, &mut pos) as i64),
-        (5, 0) => MvtValue::Uint(decode_varint(bytes, &mut pos)),
+        (4, 0) => Value::Int(decode_varint(bytes, &mut pos) as i64),
+        (5, 0) => Value::Uint(decode_varint(bytes, &mut pos)),
         (6, 0) => {
             let u = decode_varint(bytes, &mut pos);
             let s = ((u >> 1) as i64) ^ -((u & 1) as i64);
-            MvtValue::Sint(s)
+            Value::Sint(s)
         }
-        (7, 0) => MvtValue::Bool(decode_varint(bytes, &mut pos) != 0),
+        (7, 0) => Value::Bool(decode_varint(bytes, &mut pos) != 0),
         other => panic!("unexpected value tag {other:?}"),
     }
 }
@@ -199,13 +211,11 @@ fn decode_polygon_rings(geom: &[u32]) -> Vec<Vec<[i32; 2]>> {
 fn clipping_cancels_full_and_partial_hole_edges() {
     let rect = |lo, hi, y0, y1| vec![[lo, y0], [hi, y0], [hi, y1], [lo, y1]];
     let shell = rect(-5.0, 15.0, -5.0, 15.0);
-    assert!(
-        encode_polygons_mvt(&[vec![shell.clone(), rect(-2.0, 12.0, -2.0, 12.0)]], 10, 0).is_empty()
-    );
-    let commands = encode_polygons_mvt(&[vec![shell, rect(2.0, 8.0, -2.0, 4.0)]], 10, 0);
+    assert!(encode_polys(&[vec![shell.clone(), rect(-2.0, 12.0, -2.0, 12.0)]], 10, 0).is_empty());
+    let commands = encode_polys(&[vec![shell, rect(2.0, 8.0, -2.0, 4.0)]], 10, 0);
     let rings = decode_polygon_rings(&commands);
     assert_eq!(rings.len(), 1);
-    assert_eq!(shoelace_2x_i64(&rings[0]), 2 * (100 - 24));
+    assert_eq!(shoelace_2x_i128(&rings[0]), 2 * (100 - 24));
 }
 
 #[test]
@@ -220,20 +230,12 @@ fn interior_quantized_pinch_splits_into_two_squares() {
         [4.8, 5.2],
         [2.0, 5.0],
     ];
-    let rings = decode_polygon_rings(&encode_polygons_mvt(&[vec![ring]], 10, 0));
+    let rings = decode_polygon_rings(&encode_polys(&[vec![ring]], 10, 0));
     assert_eq!(rings.len(), 2);
     for r in rings {
         assert_eq!(r.len(), 4);
-        assert_eq!(shoelace_2x_i64(&r), 18);
+        assert_eq!(shoelace_2x_i128(&r), 18);
     }
-}
-
-#[test]
-fn tiny_translated_geojson_shell_is_rewound() {
-    let (x, y, s) = (100.0, 45.0, 1e-7);
-    let mut ring = [[x, y], [x, y + s], [x + s, y + s], [x + s, y], [x, y]];
-    orient_ring_y_up(&mut ring, true);
-    assert_eq!(ring[1], [x + s, y]);
 }
 
 #[test]
@@ -246,21 +248,19 @@ fn wire_schema_varints_zigzag_and_deduplication_match_mvt_2_1() {
     assert_eq!(command_integer(CMD_LINE_TO, 3), 26);
     assert_eq!(command_integer(CMD_CLOSE_PATH, 1), 15);
 
-    let mut layer = MvtLayer::new("contours", DEFAULT_MVT_EXTENT);
-    layer.add_lines_clipped(
+    let mut layer = Layer::new("contours");
+    layer.push_lines(
         Some(1),
         &[vec![[0.0, 100.0], [1000.0, 100.0], [2000.0, 200.0]]],
-        DEFAULT_MVT_BUFFER,
-        &[("elevation", MvtValue::Double(500.0))],
+        [("elevation", Value::Double(500.0))],
     );
-    layer.add_lines_clipped(
+    layer.push_lines(
         Some(2),
         &[vec![[100.0, 300.0], [200.0, 400.0]]],
-        DEFAULT_MVT_BUFFER,
-        &[("elevation", MvtValue::Double(500.0))],
+        [("elevation", Value::Double(500.0))],
     );
 
-    let wire = encode_mvt_tile(&[layer]);
+    let wire = encode_tile(&[layer]).unwrap();
     let decoded = decode_mvt_tile(&wire);
     assert_eq!(decoded.len(), 1);
     let l = &decoded[0];
@@ -268,7 +268,7 @@ fn wire_schema_varints_zigzag_and_deduplication_match_mvt_2_1() {
     assert_eq!(l.name, "contours");
     assert_eq!(l.extent, 4096);
     assert_eq!(l.keys, vec!["elevation"]);
-    assert_eq!(l.values, vec![MvtValue::Double(500.0)]);
+    assert_eq!(l.values, vec![Value::Double(500.0)]);
     assert_eq!(l.features.len(), 2);
     assert_eq!(l.features[0].id, Some(1));
     assert_eq!(l.features[0].geom_type, GeomType::LineString as u32);
@@ -278,23 +278,23 @@ fn wire_schema_varints_zigzag_and_deduplication_match_mvt_2_1() {
 
 #[test]
 fn line_sanitizer_never_emits_zero_delta_lineto_and_drops_spikes() {
-    let mut layer = MvtLayer::new("contours", 4096);
+    let mut layer = Layer::new("contours");
     // Sub-unit steps collapse to identical integer points, plus a 180-deg spike.
-    layer.add_lines_clipped(
+    let written = layer.push_lines(
         Some(7),
         &[
             vec![[10.1, 10.2], [10.3, 10.1], [20.0, 10.0], [10.2, 10.4]],
             vec![[50.0, 50.0], [50.2, 50.1]],
         ],
-        64,
-        &[("elevation", MvtValue::Double(100.0))],
+        [("elevation", Value::Double(100.0))],
     );
+    assert!(!written);
     // First line [10,10] -> [20,10] -> [10,10] collapses to a spike and drops;
     // second line [50,50] -> [50,50] drops.
-    assert!(layer.features.is_empty());
+    assert!(layer.is_empty());
 
     // Valid multi-segment line with repeated midpoints must strip duplicates and keep non-zero deltas.
-    layer.add_lines_clipped(
+    let written = layer.push_lines(
         Some(8),
         &[vec![
             [10.1, 10.2],
@@ -303,10 +303,10 @@ fn line_sanitizer_never_emits_zero_delta_lineto_and_drops_spikes() {
             [50.2, 60.1],
             [100.0, 80.0],
         ]],
-        64,
-        &[("elevation", MvtValue::Double(200.0))],
+        [("elevation", Value::Double(200.0))],
     );
-    assert_eq!(layer.features.len(), 1);
+    assert!(written);
+    assert_eq!(layer.len(), 1);
     let geom = &layer.features[0].geometry;
     let mut cx = 0i32;
     let mut cy = 0i32;
@@ -351,18 +351,20 @@ fn polygon_clipper_enforces_buffer_bounds_cw_exterior_ccw_hole_and_cursor_persis
         [500.0, 500.0],
     ];
 
-    let mut layer = MvtLayer::new("isobands", 4096);
-    layer.add_polygons_clipped(
+    let mut layer = Layer::new("isobands");
+    layer.push_polygons(
         Some(1),
-        &[vec![ext, hole]],
-        64,
-        &[
-            ("min_elevation", MvtValue::Double(100.0)),
-            ("max_elevation", MvtValue::Double(200.0)),
+        &[Polygon {
+            exterior: ext,
+            holes: vec![hole],
+        }],
+        [
+            ("min_elevation", Value::Double(100.0)),
+            ("max_elevation", Value::Double(200.0)),
         ],
     );
 
-    let wire = encode_mvt_tile(&[layer]);
+    let wire = encode_tile(&[layer]).unwrap();
     let decoded = decode_mvt_tile(&wire);
     assert_eq!(decoded[0].features.len(), 1);
     let feat = &decoded[0].features[0];
@@ -372,7 +374,7 @@ fn polygon_clipper_enforces_buffer_bounds_cw_exterior_ccw_hole_and_cursor_persis
 
     // Exterior must be clipped to [-64, 4160] and oriented CW (area > 0 in Y-down).
     assert!(
-        shoelace_2x_i64(&rings[0]) > 0,
+        shoelace_2x_i128(&rings[0]) > 0,
         "exterior must be CW in Y-down"
     );
     for &[x, y] in &rings[0] {
@@ -385,27 +387,15 @@ fn polygon_clipper_enforces_buffer_bounds_cw_exterior_ccw_hole_and_cursor_persis
     assert!(rings[0].contains(&[2000, 100]));
 
     // Hole must be oriented CCW (area < 0 in Y-down) and match exact coordinates (verifying cursor persistence).
-    assert!(shoelace_2x_i64(&rings[1]) < 0, "hole must be CCW in Y-down");
+    assert!(
+        shoelace_2x_i128(&rings[1]) < 0,
+        "hole must be CCW in Y-down"
+    );
     let min_x = rings[1].iter().map(|p| p[0]).min().unwrap();
     let max_x = rings[1].iter().map(|p| p[0]).max().unwrap();
     let min_y = rings[1].iter().map(|p| p[1]).min().unwrap();
     let max_y = rings[1].iter().map(|p| p[1]).max().unwrap();
     assert_eq!((min_x, max_x, min_y, max_y), (500, 1500, 500, 1500));
-}
-
-#[test]
-fn shoelace_accumulates_full_i32_range_without_overflow() {
-    let (lo, hi) = (i32::MIN, i32::MAX);
-    let square = [[lo, lo], [hi, lo], [hi, hi], [lo, hi]];
-    let side = i128::from(hi) - i128::from(lo);
-    assert_eq!(shoelace_2x_i128(&square), 2 * side * side);
-    assert_eq!(shoelace_2x_i64(&square), i64::MAX);
-    let mut reversed = square;
-    reversed.reverse();
-    assert_eq!(shoelace_2x_i128(&reversed), -2 * side * side);
-    assert_eq!(shoelace_2x_i64(&reversed), i64::MIN);
-    // In-range results are exact.
-    assert_eq!(shoelace_2x_i64(&[[0, 0], [4, 0], [4, 4], [0, 4]]), 32);
 }
 
 #[test]
@@ -446,7 +436,7 @@ fn extreme_extent_and_buffer_keep_deltas_within_i32() {
         vec![[-1e12, -1e12], [1e12, 1e12]],
         vec![[1e12, -1e12], [-1e12, 1e12]],
     ];
-    let geom = encode_lines_mvt(&lines, u32::MAX, i32::MAX);
+    let geom = encode_lines(&lines, u32::MAX, i32::MAX);
     let decoded = decode_lines_i64(&geom);
     assert_eq!(
         decoded,
@@ -463,7 +453,7 @@ fn extreme_extent_and_buffer_keep_deltas_within_i32() {
         [-1e12, 1e12],
         [-1e12, -1e12],
     ]];
-    let geom = encode_polygons_mvt(&[square], u32::MAX, i32::MAX);
+    let geom = encode_polys(&[square], u32::MAX, i32::MAX);
     let rings = decode_polygon_rings(&geom);
     assert_eq!(rings.len(), 1);
     assert_eq!(rings[0].len(), 4);
@@ -473,7 +463,7 @@ fn extreme_extent_and_buffer_keep_deltas_within_i32() {
     }
 
     // A buffer of i32::MIN inverts the clip window: nothing is emitted, nothing overflows.
-    assert!(encode_lines_mvt(&lines, 0, i32::MIN).is_empty());
+    assert!(encode_lines(&lines, 0, i32::MIN).is_empty());
 }
 
 #[test]
@@ -486,7 +476,7 @@ fn non_finite_and_overflowing_vertices_never_leave_the_clip_window() {
         [40.0, 30.0],
         [f64::INFINITY, f64::NEG_INFINITY],
     ]];
-    let geom = encode_lines_mvt(&lines, 100, 0);
+    let geom = encode_lines(&lines, 100, 0);
     let decoded = decode_lines_i64(&geom);
     assert_eq!(
         decoded,
@@ -495,7 +485,7 @@ fn non_finite_and_overflowing_vertices_never_leave_the_clip_window() {
 
     // Segment deltas that overflow f64 must not produce NaN -> (0, 0) vertices.
     let lines = vec![vec![[-f64::MAX, 50.0], [f64::MAX, 50.0]]];
-    for line in decode_lines_i64(&encode_lines_mvt(&lines, 100, -10)) {
+    for line in decode_lines_i64(&encode_lines(&lines, 100, -10)) {
         for p in line {
             assert!(
                 (10..=90).contains(&p[0]) && (10..=90).contains(&p[1]),
@@ -510,7 +500,7 @@ fn non_finite_and_overflowing_vertices_never_leave_the_clip_window() {
         [f64::MAX, f64::MAX],
         [-f64::MAX, f64::MAX],
     ]]];
-    for ring in decode_polygon_rings(&encode_polygons_mvt(&polys, 100, -10)) {
+    for ring in decode_polygon_rings(&encode_polys(&polys, 100, -10)) {
         for p in ring {
             assert!(
                 (10..=90).contains(&p[0]) && (10..=90).contains(&p[1]),
@@ -546,16 +536,16 @@ fn pinch_pairing_is_independent_of_ring_start_and_edge_order() {
         [5.0, 5.0],
         [2.0, 5.0],
     ];
-    let expected = canonical_rings(&encode_polygons_mvt(&[vec![base.clone()]], 10, 0));
+    let expected = canonical_rings(&encode_polys(&[vec![base.clone()]], 10, 0));
     assert_eq!(expected.len(), 2);
     for r in &expected {
-        assert_eq!(shoelace_2x_i64(r), 18);
+        assert_eq!(shoelace_2x_i128(r), 18);
     }
     for k in 1..base.len() {
         let mut ring = base.clone();
         ring.rotate_left(k);
         assert_eq!(
-            canonical_rings(&encode_polygons_mvt(&[vec![ring]], 10, 0)),
+            canonical_rings(&encode_polys(&[vec![ring]], 10, 0)),
             expected,
             "rotation {k}"
         );
@@ -567,7 +557,97 @@ fn hole_touching_shell_at_a_vertex_keeps_both_rings() {
     // Hole vertex (5, 0) lies exactly on the shell edge; no ring may be dropped.
     let shell = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
     let hole = vec![[5.0, 0.0], [8.0, 5.0], [2.0, 5.0]];
-    let rings = decode_polygon_rings(&encode_polygons_mvt(&[vec![shell, hole]], 10, 0));
-    let total: i64 = rings.iter().map(|r| shoelace_2x_i64(r)).sum();
+    let rings = decode_polygon_rings(&encode_polys(&[vec![shell, hole]], 10, 0));
+    let total: i128 = rings.iter().map(|r| shoelace_2x_i128(r)).sum();
     assert_eq!(total, 2 * 100 - 30, "{rings:?}");
+}
+
+#[test]
+fn layer_extent_and_buffer_are_validated_at_construction() {
+    let layer = Layer::new("a");
+    assert_eq!(
+        (layer.name(), layer.extent(), layer.buffer()),
+        ("a", DEFAULT_EXTENT, DEFAULT_BUFFER)
+    );
+    assert!(Layer::with_extent("a", 512, 0).is_ok());
+    let limit = MVT_COORD_LIMIT as u32;
+    assert!(Layer::with_extent("a", limit - 10, 10).is_ok());
+    for (extent, buffer) in [(0, 0), (limit, 1), (u32::MAX, 0), (1, u32::MAX)] {
+        assert_eq!(
+            Layer::with_extent("a", extent, buffer),
+            Err(MvtError::InvalidExtent { extent, buffer })
+        );
+    }
+    // The buffer is the clip window: a line 20 units outside survives only with buffer >= 20.
+    let line = [vec![[-20.0, 5.0], [-20.0, 9.0]]];
+    let mut tight = Layer::with_extent("a", 10, 0).unwrap();
+    assert!(!tight.push_lines(None, &line, []));
+    let mut loose = Layer::with_extent("a", 10, 20).unwrap();
+    assert!(loose.push_lines(None, &line, []));
+}
+
+#[test]
+fn tile_rejects_empty_and_duplicate_layer_names() {
+    assert_eq!(encode_tile(&[]), Ok(Vec::new()));
+    assert_eq!(
+        encode_tile(&[Layer::new("")]),
+        Err(MvtError::EmptyLayerName)
+    );
+    assert_eq!(
+        encode_tile(&[Layer::new("a"), Layer::new("b"), Layer::new("a")]),
+        Err(MvtError::DuplicateLayerName {
+            name: "a".to_owned()
+        })
+    );
+    let tile = encode_tile(&[Layer::new("a"), Layer::new("b")]).unwrap();
+    let names: Vec<String> = decode_mvt_tile(&tile).into_iter().map(|l| l.name).collect();
+    assert_eq!(names, ["a", "b"]);
+}
+
+#[test]
+fn properties_are_interned_and_repeated_keys_keep_the_last_value() {
+    let mut layer = Layer::new("p");
+    let square = Polygon {
+        exterior: vec![[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
+        holes: Vec::new(),
+    };
+    assert!(layer.push_polygons(
+        Some(3),
+        std::slice::from_ref(&square),
+        [
+            ("class", Value::from("water")),
+            ("depth", Value::from(2.5)),
+            ("class", Value::from("lake")),
+        ],
+    ));
+    assert!(layer.push_polygons(
+        None,
+        &[square],
+        [("ok", Value::from(true)), ("n", Value::from(7_u64))],
+    ));
+    // Nothing survives clipping: no feature, no interned properties.
+    let far = Polygon {
+        exterior: vec![[1e6, 1e6], [2e6, 1e6], [2e6, 2e6]],
+        holes: Vec::new(),
+    };
+    assert!(!layer.push_polygons(None, &[far], [("unused", Value::from(0.0))]));
+    assert_eq!(layer.len(), 2);
+
+    let decoded = &decode_mvt_tile(&encode_tile(&[layer]).unwrap())[0];
+    assert_eq!(decoded.keys, ["class", "depth", "ok", "n"]);
+    assert_eq!(
+        decoded.values,
+        [
+            Value::String("water".into()),
+            Value::Double(2.5),
+            Value::String("lake".into()),
+            Value::Bool(true),
+            Value::Uint(7),
+        ]
+    );
+    assert_eq!(decoded.features[0].id, Some(3));
+    assert_eq!(decoded.features[0].tags, [0, 2, 1, 1]);
+    assert_eq!(decoded.features[1].id, None);
+    assert_eq!(decoded.features[1].tags, [2, 3, 3, 4]);
+    assert_eq!(decoded.features[1].geom_type, GeomType::Polygon as u32);
 }

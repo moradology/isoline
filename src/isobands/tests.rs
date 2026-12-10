@@ -1,12 +1,13 @@
 use super::*;
+use crate::{NodeGrid, Resource};
 
 #[test]
 fn plateau_belongs_to_the_band_starting_at_its_value() {
-    let cell = ContourGrid::from_vertex_corners([0.0, 0.0, 1.0, 1.0], 2, 2, vec![1.0; 4]).unwrap();
-    let bands = march_isobands(&cell, &[0.0, 1.0, 2.0], 0).unwrap();
+    let cell = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![1.0; 4]).unwrap();
+    let bands = cell.isobands(&[0.0, 1.0, 2.0], Limits::UNLIMITED).unwrap();
     assert_eq!(bands.len(), 1);
-    assert_eq!((bands[0].min_elevation, bands[0].max_elevation), (1.0, 2.0));
-    assert_eq!(shoelace_2x_f64(&bands[0].polygons[0][0]).abs(), 2.0);
+    assert_eq!((bands[0].lower, bands[0].upper), (1.0, 2.0));
+    assert_eq!(shoelace_2x_f64(&bands[0].polygons[0].exterior).abs(), 2.0);
 }
 
 #[test]
@@ -20,34 +21,35 @@ fn analytical_gaussian_hill_isobands_conserve_domain_area_and_nest_donuts() {
             vals.push(100.0 * (-3.0 * (x * x + y * y)).exp());
         }
     }
-    let grid = ContourGrid::from_vertex_corners([-1.0, -1.0, 1.0, 1.0], n, n, vals).unwrap();
+    let grid = NodeGrid::vertices([-1.0, -1.0, 1.0, 1.0], n, n, vals).unwrap();
     let breaks = [0.0, 20.0, 40.0, 60.0, 80.0, 120.0];
-    let bands = march_isobands(&grid, &breaks, 500_000).unwrap();
+    let bands = grid.isobands(&breaks, Limits::vertices(500_000)).unwrap();
     assert_eq!(bands.len(), 5);
 
     // Bands [20,40), [40,60), [60,80) are donuts -> 1 exterior + 1 hole!
     for b in &bands[1..=3] {
         assert_eq!(b.polygons.len(), 1);
         assert_eq!(
-            b.polygons[0].len(),
-            2,
+            b.polygons[0].holes.len(),
+            1,
             "band [{}, {}) should have 1 exterior + 1 hole",
-            b.min_elevation,
-            b.max_elevation
+            b.lower,
+            b.upper
         );
     }
     // Top peak [80, 120) has 1 exterior + 0 holes.
     assert_eq!(bands[4].polygons.len(), 1);
-    assert_eq!(bands[4].polygons[0].len(), 1);
+    assert!(bands[4].polygons[0].holes.is_empty());
 
     // Exact area conservation across [-1, 1] x [-1, 1] (domain area = 4.0):
     let mut total_area = 0.0f64;
     for band in &bands {
         for poly in &band.polygons {
-            let ext_a = (shoelace_2x_f64(&poly[0][..poly[0].len() - 1]) * 0.5).abs();
-            let hole_a: f64 = poly[1..]
+            let ext_a = (shoelace_2x_f64(&poly.exterior) * 0.5).abs();
+            let hole_a: f64 = poly
+                .holes
                 .iter()
-                .map(|h| (shoelace_2x_f64(&h[..h.len() - 1]) * 0.5).abs())
+                .map(|h| (shoelace_2x_f64(h) * 0.5).abs())
                 .sum();
             assert!(ext_a > hole_a);
             total_area += ext_a - hole_a;
@@ -62,20 +64,18 @@ fn analytical_gaussian_hill_isobands_conserve_domain_area_and_nest_donuts() {
 #[test]
 fn saddle_and_double_saddle_isobands_conserve_area_with_zero_gaps() {
     // Explicit 2x2 saddle: TL=0, TR=10, BR=0, BL=10 -> center=5.0
-    let grid =
-        ContourGrid::from_vertex_corners([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 10.0, 10.0, 0.0])
-            .unwrap();
+    let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 10.0, 10.0, 0.0]).unwrap();
     let breaks = [-1.0, 3.0, 7.0, 11.0];
-    let bands = march_isobands(&grid, &breaks, 10_000).unwrap();
+    let bands = grid.isobands(&breaks, Limits::vertices(10_000)).unwrap();
     assert_eq!(bands.len(), 3);
     // Middle band [3, 7) spans the double saddle cleanly into 1 octagon.
     assert_eq!(bands[1].polygons.len(), 1);
-    assert_eq!(bands[1].polygons[0][0].len(), 9); // 8 vertices + closing vertex
+    assert_eq!(bands[1].polygons[0].exterior.len(), 9); // 8 vertices + closing vertex
 
     let mut total_area = 0.0;
     for b in &bands {
         for poly in &b.polygons {
-            let ext_a = (shoelace_2x_f64(&poly[0][..poly[0].len() - 1]) * 0.5).abs();
+            let ext_a = (shoelace_2x_f64(&poly.exterior) * 0.5).abs();
             total_area += ext_a;
         }
     }
@@ -88,19 +88,165 @@ fn saddle_and_double_saddle_isobands_conserve_area_with_zero_gaps() {
 #[test]
 fn checkerboard_isobands_fail_during_segment_collection() {
     let n = 256;
-    let vals = (0..n * n).map(|i| ((i / n + i % n) % 2) as f64).collect();
-    let grid =
-        ContourGrid::from_vertex_corners([0.0, 0.0, n as f64, n as f64], n, n, vals).unwrap();
-    let err = march_isobands_with_limits(
-        &grid,
-        &[0.5, 2.0],
-        ExtractLimits {
-            max_vertices: 0,
-            max_edges: 1_000,
-        },
-    )
-    .unwrap_err();
-    assert!(err.contains("edge count exceeds cap (1000)"), "{err}");
-    let err = march_isobands(&grid, &[0.5, 2.0], 1_000).unwrap_err();
-    assert!(err.contains("vertex count exceeds cap (1000)"), "{err}");
+    let vals: Vec<f64> = (0..n * n).map(|i| ((i / n + i % n) % 2) as f64).collect();
+    let grid = NodeGrid::vertices([0.0, 0.0, n as f64, n as f64], n, n, vals).unwrap();
+    assert_eq!(
+        grid.isobands(&[0.5, 2.0], Limits::UNLIMITED.with_max_edges(1_000)),
+        Err(Error::LimitExceeded {
+            resource: Resource::Edges,
+            limit: 1_000
+        })
+    );
+    assert_eq!(
+        grid.isobands(&[0.5, 2.0], Limits::vertices(1_000)),
+        Err(Error::LimitExceeded {
+            resource: Resource::Vertices,
+            limit: 1_000
+        })
+    );
+}
+
+#[test]
+fn breaks_must_be_finite_and_strictly_increasing() {
+    let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 1.0, 2.0, 3.0]).unwrap();
+    let run = |breaks: &[f64]| grid.isobands(breaks, Limits::UNLIMITED);
+    assert_eq!(
+        run(&[0.0, f64::NAN]),
+        Err(Error::NonFiniteLevel { index: 1 })
+    );
+    assert_eq!(
+        run(&[f64::NEG_INFINITY, 1.0]),
+        Err(Error::NonFiniteLevel { index: 0 })
+    );
+    assert_eq!(
+        run(&[0.0, 2.0, 1.0]),
+        Err(Error::UnsortedBreaks { index: 2 })
+    );
+    assert_eq!(
+        run(&[0.0, 1.0, 1.0]),
+        Err(Error::UnsortedBreaks { index: 2 })
+    );
+    assert_eq!(run(&[]), Ok(Vec::new()));
+    assert_eq!(run(&[1.0]), Ok(Vec::new()));
+    assert_eq!(run(&[-1.0, 10.0]).unwrap().len(), 1);
+}
+
+#[test]
+fn exteriors_are_clockwise_and_holes_counter_clockwise_in_world_space() {
+    // A ring of 1s around a 0 centre: the [0.5, 2) band is a donut.
+    let vals = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 1.0, 1.0, 0.0, //
+        0.0, 1.0, 0.0, 1.0, 0.0, //
+        0.0, 1.0, 1.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+    ];
+    let grid = NodeGrid::vertices([0.0, 0.0, 4.0, 4.0], 5, 5, vals).unwrap();
+    let bands = grid.isobands(&[0.5, 2.0], Limits::UNLIMITED).unwrap();
+    let poly = &bands[0].polygons[0];
+    assert_eq!(poly.holes.len(), 1);
+    assert!(
+        shoelace_2x_f64(&poly.exterior) < 0.0,
+        "exterior must be CW (Y-up)"
+    );
+    assert!(
+        shoelace_2x_f64(&poly.holes[0]) > 0.0,
+        "hole must be CCW (Y-up)"
+    );
+}
+
+#[test]
+fn collapsed_band_nests_each_hole_in_its_coincident_exterior() {
+    // Concentric rings of 0/1 with breaks so close to 0 that both band boundaries round onto
+    // the grid nodes: each ring's hole coincides exactly with an exterior. Every hole must
+    // land in that exterior (net area 0), independent of the north-up world orientation.
+    let n = 8;
+    let vals: Vec<f64> = (0..n * n)
+        .map(|i| {
+            let (r, c) = (i / n, i % n);
+            (r.min(c).min(n - 1 - r).min(n - 1 - c) % 2) as f64
+        })
+        .collect();
+    let breaks = [
+        -1000.0,
+        f64::from_bits(95),
+        f64::from_bits(531_424_751_801_860_096),
+    ];
+    let grid = NodeGrid::vertices([0.0, 0.0, 7.0, 7.0], n, n, vals).unwrap();
+    let bands = grid.isobands(&breaks, Limits::UNLIMITED).unwrap();
+    let thin = &bands[1];
+    assert!(!thin.polygons.is_empty());
+    for poly in &thin.polygons {
+        let net: f64 = shoelace_2x_f64(&poly.exterior)
+            + poly.holes.iter().map(|h| shoelace_2x_f64(h)).sum::<f64>();
+        assert_eq!(net, 0.0, "{poly:?}");
+    }
+}
+
+#[test]
+fn band_narrower_than_coordinate_resolution_yields_no_noise_polygons() {
+    // No node equals 0, so both boundaries of [0, 1.3e-320) round onto the 0-isoline and the
+    // traced rings are zero-width out-and-back paths whose computed area is rounding noise.
+    let cells = [
+        -34.5, -34.5, -34.5, 49.5, 49.5, 49.5, 49.5, 49.5, 49.5, 49.5, -44.5,
+    ];
+    let n = 20;
+    let vals: Vec<f64> = (0..n * n).map(|i| cells[i % cells.len()]).collect();
+    let grid = NodeGrid::vertices([0.0, 0.0, 19.0, 19.0], n, n, vals).unwrap();
+    let bands = grid
+        .isobands(&[-23.0, 0.0, f64::from_bits(2562)], Limits::UNLIMITED)
+        .unwrap();
+    assert_eq!(bands.len(), 1);
+    assert_eq!((bands[0].lower, bands[0].upper), (-23.0, 0.0));
+}
+
+#[test]
+fn hair_thin_annulus_nests_its_hole_despite_near_coincident_boundaries() {
+    // Breaks just above 0 make the [lo, hi) band a hair-thin annulus around the 0-valued
+    // nodes: its outer and inner rings coincide except for denormal offsets along col 0, so
+    // a test point on the hole's boundary is ill-conditioned.
+    let cells = [43.5, -64.0, -0.5, -0.5, -0.5, -0.5, 0.0, 47.5];
+    let (w, h) = (11, 17);
+    let vals: Vec<f64> = (0..w * h).map(|i| cells[i % cells.len()]).collect();
+    let grid = NodeGrid::vertices([0.0, 0.0, 10.0, 16.0], w, h, vals).unwrap();
+    let breaks = [
+        -1000.0,
+        f64::from_bits(1_090_543_598),
+        f64::from_bits(254_396_807_995),
+        1000.0,
+    ];
+    let bands = grid.isobands(&breaks, Limits::UNLIMITED).unwrap();
+    let total: f64 = bands
+        .iter()
+        .flat_map(|b| &b.polygons)
+        .map(|p| {
+            let net = shoelace_2x_f64(&p.exterior)
+                + p.holes.iter().map(|h| shoelace_2x_f64(h)).sum::<f64>();
+            assert!(
+                net <= 1e-9,
+                "polygon area must be non-negative (CW, Y-up): {net}"
+            );
+            -0.5 * net
+        })
+        .sum();
+    assert!((total - 160.0).abs() < 1e-9, "area {total} != 160");
+}
+
+#[test]
+fn rings_that_collapse_in_world_coordinates_are_not_emitted() {
+    // A 1.45e-101 offset survives next to grid row 0 in index space but vanishes in north-up
+    // world space (`top - 1e-101 == top`): such rings must not come out with zero area.
+    let (w, h) = (9, 6);
+    let vals: Vec<f64> = (0..w * h).map(|i| ((i / w + i % w) % 2) as f64).collect();
+    let grid = NodeGrid::vertices([0.0, 0.0, 8.0, 5.0], w, h, vals).unwrap();
+    let tiny = f64::from_bits(3_098_544_980_684_046_336);
+    let bands = grid
+        .isobands(&[-1000.0, tiny, 1000.0], Limits::UNLIMITED)
+        .unwrap();
+    for poly in bands.iter().flat_map(|b| &b.polygons) {
+        assert!(shoelace_2x_f64(&poly.exterior) < 0.0, "{poly:?}");
+        for hole in &poly.holes {
+            assert!(shoelace_2x_f64(hole) > 0.0, "{poly:?}");
+        }
+    }
 }
