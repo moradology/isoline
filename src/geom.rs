@@ -48,17 +48,27 @@ pub fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
         .sum()
 }
 
-/// Orient a closed ring (`first == last` or open) for RFC 7946 GeoJSON (Y-up coordinate space):
+/// Orient a ring for RFC 7946 GeoJSON (Y-up coordinate space):
 /// `is_exterior == true` -> CCW (`area > 0`), `is_exterior == false` (hole) -> CW (`area < 0`).
+///
+/// # Ring conventions
+///
+/// Both ring forms are accepted and the form is preserved:
+/// * **closed** (`first == last`, as emitted by `march_contours`, `march_isobands` and
+///   `polygonize_grid`): the repeated closing vertex is excluded from the area computation;
+/// * **open** (no repeated closing vertex, as used internally by the MVT encoder before
+///   `ClosePath`): every vertex counts, so a 3-vertex open triangle is oriented like any other.
+///
+/// Rings with fewer than 3 distinct vertices have no area and are left untouched.
 pub fn orient_ring_y_up(ring: &mut [[f64; 2]], is_exterior: bool) {
-    if ring.len() < 4 {
-        return;
-    }
-    let open_len = if ring.first() == ring.last() {
+    let open_len = if ring.len() >= 2 && ring.first() == ring.last() {
         ring.len() - 1
     } else {
         ring.len()
     };
+    if open_len < 3 {
+        return;
+    }
     let area2 = shoelace_2x_f64(&ring[..open_len]);
     let flip = if is_exterior {
         area2 < 0.0
@@ -67,5 +77,42 @@ pub fn orient_ring_y_up(ring: &mut [[f64; 2]], is_exterior: bool) {
     };
     if flip {
         ring.reverse();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CW_TRI: [[f64; 2]; 3] = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]];
+
+    #[test]
+    fn open_triangle_is_oriented() {
+        let mut ring = CW_TRI;
+        orient_ring_y_up(&mut ring, true);
+        assert!(shoelace_2x_f64(&ring) > 0.0);
+        let mut hole = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        orient_ring_y_up(&mut hole, false);
+        assert!(shoelace_2x_f64(&hole) < 0.0);
+    }
+
+    #[test]
+    fn closed_triangle_is_oriented_and_stays_closed() {
+        let mut ring = vec![CW_TRI[0], CW_TRI[1], CW_TRI[2], CW_TRI[0]];
+        orient_ring_y_up(&mut ring, true);
+        assert_eq!(ring.first(), ring.last());
+        assert!(shoelace_2x_f64(&ring[..3]) > 0.0);
+    }
+
+    #[test]
+    fn degenerate_rings_untouched() {
+        let mut two = [[0.0, 0.0], [1.0, 1.0]];
+        orient_ring_y_up(&mut two, true);
+        assert_eq!(two, [[0.0, 0.0], [1.0, 1.0]]);
+        let mut closed_two = [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]];
+        orient_ring_y_up(&mut closed_two, true);
+        assert_eq!(closed_two, [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]]);
+        let mut empty: [[f64; 2]; 0] = [];
+        orient_ring_y_up(&mut empty, true);
     }
 }
