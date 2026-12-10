@@ -350,3 +350,31 @@ fn extract_limits_derive_edge_budget_from_vertex_cap() {
         DEFAULT_MAX_CONTOUR_VERTICES
     );
 }
+
+#[test]
+fn vertex_cap_is_enforced_uniformly_across_extractors() {
+    // Edge cap disabled, so only the output-vertex budget can trip.
+    let limits = ExtractLimits {
+        max_vertices: 5,
+        max_edges: 0,
+    };
+    let n = 8;
+    let vals: Vec<f64> = checkerboard(n);
+    let bbox = [0.0, 0.0, n as f64, n as f64];
+    let vgrid = ContourGrid::from_vertex_corners(bbox, n, n, vals.clone()).unwrap();
+    let pgrid = ContourGrid::from_pixel_classes(bbox, n, n, vals).unwrap();
+
+    let msg = "vertex count exceeds cap (5)";
+    let err = march_contours_with_limits(&vgrid, &[0.5], limits).unwrap_err();
+    assert!(err.starts_with("contour ") && err.contains(msg), "{err}");
+    let err = crate::march_isobands_with_limits(&vgrid, &[0.5, 2.0], limits).unwrap_err();
+    assert!(err.starts_with("isoband ") && err.contains(msg), "{err}");
+    let err = crate::polygonize_grid_with_limits(&pgrid, limits).unwrap_err();
+    assert!(err.starts_with("polygonize ") && err.contains(msg), "{err}");
+
+    // `max_vertices == 0` disables the cap on every path.
+    let off = ExtractLimits::UNLIMITED;
+    assert!(march_contours_with_limits(&vgrid, &[0.5], off).is_ok());
+    assert!(crate::march_isobands_with_limits(&vgrid, &[0.5, 2.0], off).is_ok());
+    assert!(crate::polygonize_grid_with_limits(&pgrid, off).is_ok());
+}

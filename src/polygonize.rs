@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::contours::{ContourGrid, EdgeBudget, ExtractLimits, cap_or_unlimited};
+use super::contours::{ContourGrid, Budget, ExtractLimits};
 use super::isobands::nest_rings;
 use crate::geom::shoelace_2x_i128;
 
@@ -55,9 +55,7 @@ pub fn polygonize_grid_with_limits(
             "polygonize grid dimensions {w}x{h} exceed the i32 corner index range"
         ));
     }
-    let max_vertices = limits.max_vertices;
-    let max_verts = cap_or_unlimited(max_vertices);
-    let mut budget = EdgeBudget::new(limits, "polygonize", false);
+    let mut budget = Budget::new(limits, "polygonize", false);
 
     let mut classes: Vec<Option<i64>> = Vec::with_capacity(w * h);
     for &v in &grid.values {
@@ -96,7 +94,7 @@ pub fn polygonize_grid_with_limits(
             if c == 0 || classes[r * w + (c - 1)] != Some(cls) {
                 edges.push(([cc, rr + 1], [cc, rr]));
             }
-            budget.charge(edges.len() - before)?;
+            budget.charge_edges(edges.len() - before)?;
         }
     }
 
@@ -108,7 +106,6 @@ pub fn polygonize_grid_with_limits(
     };
 
     let mut out = Vec::with_capacity(by_class.len());
-    let mut total_vertices = 0usize;
 
     for (cls, edges) in by_class {
         if edges.is_empty() {
@@ -146,12 +143,7 @@ pub fn polygonize_grid_with_limits(
                 return Ok(());
             }
 
-            total_vertices += simplified.len() + 1;
-            if total_vertices > max_verts {
-                return Err(format!(
-                    "polygonize vertex count exceeds cap ({max_vertices}); reduce bbox/max_size"
-                ));
-            }
+            budget.charge_vertices(simplified.len() + 1)?;
 
             let mut world_ring: Vec<[f64; 2]> = simplified
                 .iter()

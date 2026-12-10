@@ -61,45 +61,66 @@ pub(crate) const fn cap_or_unlimited(cap: usize) -> usize {
     if cap == 0 { usize::MAX } else { cap }
 }
 
-/// Running edge budget charged during intermediate edge collection.
-pub(crate) struct EdgeBudget {
-    used: usize,
+/// Single running budget shared by every extraction path (contour, isoband, polygonize).
+///
+/// Tracks both intermediate edges ([`Budget::charge_edges`]) and emitted output vertices
+/// ([`Budget::charge_vertices`]) against one [`ExtractLimits`], so all paths enforce the caps
+/// with identical semantics and error messages. A cap of `0` means unlimited.
+pub(crate) struct Budget {
+    edges: usize,
+    vertices: usize,
     max_edges: usize,
+    max_vertices: usize,
     /// Whether every collected edge is guaranteed to become at least one output vertex, in
-    /// which case exceeding `max_vertices` is also a certain (early) vertex-cap failure.
-    vertex_floor: Option<usize>,
+    /// which case exceeding `max_vertices` while collecting edges is also a certain (early)
+    /// vertex-cap failure.
+    edges_are_vertices: bool,
     what: &'static str,
     limits: ExtractLimits,
 }
 
-impl EdgeBudget {
+impl Budget {
     pub(crate) fn new(limits: ExtractLimits, what: &'static str, edges_are_vertices: bool) -> Self {
         Self {
-            used: 0,
+            edges: 0,
+            vertices: 0,
             max_edges: cap_or_unlimited(limits.max_edges),
-            vertex_floor: edges_are_vertices.then_some(cap_or_unlimited(limits.max_vertices)),
+            max_vertices: cap_or_unlimited(limits.max_vertices),
+            edges_are_vertices,
             what,
             limits,
         }
     }
 
-    /// Charge `n` newly collected edges, failing as soon as a cap is exceeded.
+    fn vertex_error(&self) -> String {
+        format!(
+            "{} vertex count exceeds cap ({}); increase increment or reduce bbox/max_size",
+            self.what, self.limits.max_vertices
+        )
+    }
+
+    /// Charge `n` newly collected intermediate edges, failing as soon as a cap is exceeded.
     #[inline]
-    pub(crate) fn charge(&mut self, n: usize) -> Result<(), String> {
-        self.used = self.used.saturating_add(n);
-        if self.used > self.max_edges {
+    pub(crate) fn charge_edges(&mut self, n: usize) -> Result<(), String> {
+        self.edges = self.edges.saturating_add(n);
+        if self.edges > self.max_edges {
             return Err(format!(
                 "{} edge count exceeds cap ({}); increase increment or reduce bbox/max_size",
                 self.what, self.limits.max_edges
             ));
         }
-        if let Some(max_verts) = self.vertex_floor
-            && self.used > max_verts
-        {
-            return Err(format!(
-                "{} vertex count exceeds cap ({}); increase increment or reduce bbox/max_size",
-                self.what, self.limits.max_vertices
-            ));
+        if self.edges_are_vertices && self.edges > self.max_vertices {
+            return Err(self.vertex_error());
+        }
+        Ok(())
+    }
+
+    /// Charge `n` output vertices, failing as soon as the vertex cap is exceeded.
+    #[inline]
+    pub(crate) fn charge_vertices(&mut self, n: usize) -> Result<(), String> {
+        self.vertices = self.vertices.saturating_add(n);
+        if self.vertices > self.max_vertices {
+            return Err(self.vertex_error());
         }
         Ok(())
     }
@@ -538,12 +559,9 @@ pub fn march_contours_with_limits(
     grid.validate_backing_slice(2)?;
     let w = grid.width;
     let h = grid.height;
-    let max_verts = cap_or_unlimited(limits.max_vertices);
-    let mut budget = EdgeBudget::new(limits, "contour", true);
+    let mut budget = Budget::new(limits, "contour", true);
 
     let mut out = Vec::with_capacity(levels.len());
-    let mut total_vertices = 0usize;
-
     for &z in levels {
         if !z.is_finite() {
             continue;
@@ -643,7 +661,7 @@ pub fn march_contours_with_limits(
                 };
 
                 level_segments(mask, [tl, tr, br, bl], z, &mut push_pair);
-                budget.charge(segs.len() - before)?;
+                budget.charge_edges(segs.len() - before)?;
             }
         }
 
@@ -651,7 +669,7 @@ pub fn march_contours_with_limits(
             continue;
         }
 
-        let lines = chain_segments(&segs, &adj, &mut total_vertices, max_verts)?;
+        let lines = chain_segments(&segs, &adj, &mut budget)?;
         if !lines.is_empty() {
             out.push(ContourLevel {
                 elevation: z,
@@ -669,8 +687,7 @@ fn walk_chain(
     visited: &mut [bool],
     start_seg: usize,
     start_edge: EdgeKey,
-    total_vertices: &mut usize,
-    max_vertices: usize,
+    budget: &mut Budget,
 ) -> Result<Vec<[f64; 2]>, String> {
     visited[start_seg] = true;
     let s0 = &segs[start_seg];
@@ -680,24 +697,14 @@ fn walk_chain(
         (s0.p1, s0.p0, s0.e0)
     };
     let mut pts = vec![first_pt, cur_pt];
-    *total_vertices += 2;
-    if *total_vertices > max_vertices {
-        return Err(format!(
-            "contour vertex count exceeds cap ({max_vertices}); increase increment or reduce bbox/max_size"
-        ));
-    }
+    budget.charge_vertices(2)?;
 
     while let Some(neighbors) = adj.get(&cur_edge) {
         let next_seg = neighbors.iter().copied().find(|&idx| !visited[idx]);
         let Some(ns) = next_seg else {
             if cur_edge == start_edge && pts.len() >= 3 {
                 pts.push(pts[0]);
-                *total_vertices += 1;
-                if *total_vertices > max_vertices {
-                    return Err(format!(
-                        "contour vertex count exceeds cap ({max_vertices}); increase increment or reduce bbox/max_size"
-                    ));
-                }
+                budget.charge_vertices(1)?;
             }
             break;
         };
@@ -712,21 +719,11 @@ fn walk_chain(
         cur_edge = next_edge;
         if cur_edge == start_edge && pts.len() >= 2 {
             pts.push(pts[0]);
-            *total_vertices += 1;
-            if *total_vertices > max_vertices {
-                return Err(format!(
-                    "contour vertex count exceeds cap ({max_vertices}); increase increment or reduce bbox/max_size"
-                ));
-            }
+            budget.charge_vertices(1)?;
             break;
         }
         pts.push(cur_pt);
-        *total_vertices += 1;
-        if *total_vertices > max_vertices {
-            return Err(format!(
-                "contour vertex count exceeds cap ({max_vertices}); increase increment or reduce bbox/max_size"
-            ));
-        }
+        budget.charge_vertices(1)?;
     }
     pts.dedup();
     Ok(pts)
@@ -735,8 +732,7 @@ fn walk_chain(
 fn chain_segments(
     segs: &[Segment],
     adj: &HashMap<EdgeKey, Vec<usize>>,
-    total_vertices: &mut usize,
-    max_vertices: usize,
+    budget: &mut Budget,
 ) -> Result<Vec<Vec<[f64; 2]>>, String> {
     let mut visited = vec![false; segs.len()];
     let mut chains = Vec::new();
@@ -761,8 +757,7 @@ fn chain_segments(
                 &mut visited,
                 seg_i,
                 ek,
-                total_vertices,
-                max_vertices,
+                budget,
             )?);
         }
     }
@@ -776,8 +771,7 @@ fn chain_segments(
                 &mut visited,
                 seg_i,
                 seg.e0,
-                total_vertices,
-                max_vertices,
+                budget,
             )?);
         }
     }

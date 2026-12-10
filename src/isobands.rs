@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use super::contours::{
-    CellEdge, ContourGrid, EdgeAxis, EdgeBudget, EdgeKey, ExtractLimits, cap_or_unlimited,
+    CellEdge, ContourGrid, EdgeAxis, Budget, EdgeKey, ExtractLimits,
     interp_edge, level_segments,
 };
 use crate::geom::shoelace_2x_f64;
@@ -83,8 +83,7 @@ pub fn march_isobands_with_limits(
     }
     let w = grid.width;
     let h = grid.height;
-    let max_verts = cap_or_unlimited(limits.max_vertices);
-    let mut budget = EdgeBudget::new(limits, "isoband", true);
+    let mut budget = Budget::new(limits, "isoband", true);
 
     let cell_cols = w - 1;
     let cell_rows = h - 1;
@@ -101,7 +100,6 @@ pub fn march_isobands_with_limits(
     }
 
     let mut out = Vec::with_capacity(breaks.len() - 1);
-    let mut total_vertices = 0usize;
 
     for pair in breaks.windows(2) {
         let lo = pair[0];
@@ -356,7 +354,7 @@ pub fn march_isobands_with_limits(
                         _ => {}
                     }
                 }
-                budget.charge(pushed.replace(0))?;
+                budget.charge_edges(pushed.replace(0))?;
             }
         }
 
@@ -364,7 +362,7 @@ pub fn march_isobands_with_limits(
             continue;
         }
 
-        let rings = trace_closed_rings(&segs, &out_adj, &mut total_vertices, max_verts)?;
+        let rings = trace_closed_rings(&segs, &out_adj, &mut budget)?;
         let polygons = nest_rings(rings);
         if !polygons.is_empty() {
             out.push(IsobandLevel {
@@ -385,8 +383,7 @@ type ClosedRingWithArea = (Vec<[f64; 2]>, f64);
 fn trace_closed_rings(
     segs: &[DirSeg],
     out_adj: &HashMap<TopoVertex, Vec<usize>>,
-    total_vertices: &mut usize,
-    max_vertices: usize,
+    budget: &mut Budget,
 ) -> Result<Vec<ClosedRingWithArea>, String> {
     let mut visited = vec![false; segs.len()];
     let mut rings = Vec::new();
@@ -404,12 +401,7 @@ fn trace_closed_rings(
         let mut prev_g = first.gu;
         let mut cur_g = first.gv;
 
-        *total_vertices += 2;
-        if *total_vertices > max_vertices {
-            return Err(format!(
-                "isoband vertex count exceeds cap ({max_vertices}); increase increment or reduce bbox/max_size"
-            ));
-        }
+        budget.charge_vertices(2)?;
 
         while cur_v != start_v {
             let Some(cands) = out_adj.get(&cur_v) else {
@@ -427,12 +419,7 @@ fn trace_closed_rings(
             if cur_v != start_v {
                 pts.push(ns.pv);
                 g_pts.push(ns.gv);
-                *total_vertices += 1;
-                if *total_vertices > max_vertices {
-                    return Err(format!(
-                        "isoband vertex count exceeds cap ({max_vertices}); increase increment or reduce bbox/max_size"
-                    ));
-                }
+                budget.charge_vertices(1)?;
             }
         }
 
@@ -440,12 +427,7 @@ fn trace_closed_rings(
             let g_area2 = shoelace_2x_f64(&g_pts);
             if g_area2.abs() > 1e-18 {
                 pts.push(pts[0]);
-                *total_vertices += 1;
-                if *total_vertices > max_vertices {
-                    return Err(format!(
-                        "isoband vertex count exceeds cap ({max_vertices}); increase increment or reduce bbox/max_size"
-                    ));
-                }
+                budget.charge_vertices(1)?;
                 rings.push((pts, g_area2));
             }
         }
