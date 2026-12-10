@@ -17,12 +17,12 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use isoline::mvt::{Layer, MvtError, Value, encode_tile};
+use isoline::mvt::{Layer, MAX_COORD, MvtError, Value, encode_tile};
 use isoline::{CellGrid, Limits, Polygon};
 use libfuzzer_sys::fuzz_target;
 
 /// Largest `extent + buffer` the encoder accepts (`2^30 - 1`).
-const LIMIT: u32 = (1 << 30) - 1;
+const LIMIT: u32 = MAX_COORD;
 
 const EXTREMES: [i32; 12] = [
     i32::MIN,
@@ -165,6 +165,10 @@ fn fields(bytes: &[u8]) -> Vec<(u64, &[u8])> {
                 let len = read_varint(bytes, &mut pos) as usize;
                 pos += len;
                 &bytes[pos - len..pos]
+            }
+            5 => {
+                pos += 4;
+                &bytes[start..pos]
             }
             other => panic!("unexpected wire type {other}"),
         };
@@ -435,7 +439,7 @@ fuzz_target!(|input: Input| {
         .map(|i| v.classes.get(i).map_or(0.0, |&c| f64::from(c % 4)))
         .collect();
     let grid = CellGrid::new([0.0, 0.0, w as f64, h as f64], w, h, values).unwrap();
-    let classes = grid.polygonize(Limits::UNLIMITED).unwrap();
+    let classes = grid.polygonize_with_limits(Limits::UNLIMITED).unwrap();
     let [ox, oy] = v.offset.to_i32().map(i64::from);
     let (sx, sy) = (v.scale_x.factor(), v.scale_y.factor());
     // Corner `(c, r)` sits at world `(c, h - r)`; map back to Y-down corner indices first.
@@ -471,10 +475,14 @@ fuzz_target!(|input: Input| {
                 .map(|poly| {
                     poly.iter()
                         .map(|r| {
-                            r[..r.len() - 1]
+                            // `polygonize` emits RFC 7946 (CCW ext / CW hole in Y-up); flipping Y
+                            // produces CCW ext / CW hole in Y-down, which MVT reverses to CW / CCW.
+                            let mut ring: Vec<[i32; 2]> = r[..r.len() - 1]
                                 .iter()
                                 .map(|p| p.map(|c| c as i32))
-                                .collect()
+                                .collect();
+                            ring.reverse();
+                            ring
                         })
                         .collect()
                 })
@@ -511,9 +519,13 @@ fuzz_target!(|input: Input| {
         .collect();
     let _ = group(decode(&encode_polygons(&polys, extent, buffer), true, win));
 
-    // Whole-tile path with properties must not panic.
+    // Whole-tile path with properties (including Float and signed integers) must not panic.
     let mut layer = Layer::with_extent("fuzz", extent, buffer).unwrap();
-    layer.push_lines(Some(1), &lines, [("k", Value::Double(f64::NAN))]);
+    layer.push_lines(
+        Some(1),
+        &lines,
+        [("k", Value::Double(f64::NAN)), ("f", Value::from(1.25_f32))],
+    );
     let polys: Vec<Polygon> = polys
         .into_iter()
         .filter_map(|mut rings| {
@@ -530,7 +542,7 @@ fuzz_target!(|input: Input| {
     layer.push_polygons(
         None,
         &polys,
-        [("k", Value::Sint(i64::MIN)), ("k", Value::from("x"))],
+        [("k", Value::from(i64::MIN)), ("k", Value::from("x"))],
     );
     let _ = encode_tile(&[layer]).unwrap();
 });

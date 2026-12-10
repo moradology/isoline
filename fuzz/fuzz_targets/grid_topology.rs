@@ -186,7 +186,7 @@ fn class_of(v: f64) -> Option<i64> {
 fn check_polygonize(input: &Input, w: usize, h: usize, vals: &[f64]) {
     let g = cell_grid(w, h, vals);
     let full: Vec<ClassPolygons> = g
-        .polygonize(Limits::UNLIMITED)
+        .polygonize_with_limits(Limits::UNLIMITED)
         .expect("unlimited polygonize must succeed");
 
     let classes: Vec<Option<i64>> = vals.iter().map(|&v| class_of(v)).collect();
@@ -244,9 +244,10 @@ fn check_polygonize(input: &Input, w: usize, h: usize, vals: &[f64]) {
                 assert_eq!(sorted.len(), open.len(), "ring revisits a vertex: {ring:?}");
                 let area = shoelace_2x_f64(open);
                 if ri == 0 {
-                    assert!(area > 0.0, "exterior must be CW in Y-down (area {area})");
+                    // RFC 7946 CCW in Y-up flips to CCW (< 0) in Y-down grid coordinates.
+                    assert!(area < 0.0, "exterior must be CCW in Y-up (area {area})");
                 } else {
-                    assert!(area < 0.0, "hole must be CCW in Y-down (area {area})");
+                    assert!(area > 0.0, "hole must be CW in Y-up (area {area})");
                 }
             }
             for hole in holes {
@@ -324,7 +325,7 @@ fn check_polygonize(input: &Input, w: usize, h: usize, vals: &[f64]) {
     );
 
     let lim = limits(input);
-    match g.polygonize(lim) {
+    match g.polygonize_with_limits(lim) {
         Ok(capped) => {
             assert_eq!(capped, full);
             assert!(!exceeds(out_vertices, lim.max_vertices()));
@@ -344,12 +345,12 @@ fn check_contours(input: &Input, w: usize, h: usize, vals: &[f64], levels: &[f64
     let lim = limits(input);
     if let Some(index) = levels.iter().position(|z| !z.is_finite()) {
         let err = Err(Error::NonFiniteLevel { index });
-        assert_eq!(g.contours(levels, Limits::UNLIMITED), err);
-        assert_eq!(g.contours(levels, lim), err);
+        assert_eq!(g.contours_with_limits(levels, Limits::UNLIMITED), err);
+        assert_eq!(g.contours_with_limits(levels, lim), err);
         return;
     }
     let full: Vec<Contour> = g
-        .contours(levels, Limits::UNLIMITED)
+        .contours_with_limits(levels, Limits::UNLIMITED)
         .expect("unlimited contours must succeed");
     let mut out_vertices = 0;
     // Output segments are a lower bound on the segments charged to the edge budget (chaining
@@ -381,7 +382,7 @@ fn check_contours(input: &Input, w: usize, h: usize, vals: &[f64], levels: &[f64
             }
         }
     }
-    match g.contours(levels, lim) {
+    match g.contours_with_limits(levels, lim) {
         Ok(capped) => {
             assert_eq!(capped, full);
             assert!(!exceeds(out_vertices, lim.max_vertices()));
@@ -405,7 +406,7 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
     let g = node_grid(w, h, vals);
     let top = (h - 1) as f64;
     let full: Vec<Isoband> = g
-        .isobands(breaks, Limits::UNLIMITED)
+        .isobands_with_limits(breaks, Limits::UNLIMITED)
         .expect("unlimited isobands must succeed");
     let mut out_vertices = 0;
     let mut out_edges = 0;
@@ -413,25 +414,25 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
     for band in &full {
         assert!(band.lower < band.upper);
         for poly in &band.polygons {
-            // Orientation is checked on the world rings themselves (north-up, so exteriors
-            // are CW: negative area); flipping would add rounding of its own.
+            // Orientation is checked on the world rings themselves (RFC 7946 north-up:
+            // exteriors are CCW with positive area, holes are CW with negative area).
             let world = std::iter::once(&poly.exterior).chain(&poly.holes);
             let mut area = 0.0;
             for (ri, ring) in world.enumerate() {
                 check_ring_closed(ring);
                 out_vertices += ring.len();
                 out_edges += ring.len() - 1;
-                let a = -0.5 * shoelace_2x_f64(&ring[..ring.len() - 1]);
+                let a = 0.5 * shoelace_2x_f64(&ring[..ring.len() - 1]);
                 if ri == 0 {
-                    assert!(a > 0.0, "isoband exterior must be CW in Y-up world space");
+                    assert!(a > 0.0, "isoband exterior must be CCW in Y-up world space");
                 } else {
-                    assert!(a < 0.0, "isoband hole must be CCW in Y-up world space");
+                    assert!(a < 0.0, "isoband hole must be CW in Y-up world space");
                 }
                 area += a;
             }
             let rings = flip_polygon(poly, top);
             let (ext, holes) = rings.split_first().expect("polygon without exterior");
-            let ext_area = -0.5 * shoelace_2x_f64(&poly.exterior[..poly.exterior.len() - 1]);
+            let ext_area = 0.5 * shoelace_2x_f64(&poly.exterior[..poly.exterior.len() - 1]);
             assert!(
                 area > -1e-9 * ext_area.max(1.0),
                 "holes exceed exterior area"
@@ -465,7 +466,7 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
         );
     }
     let lim = limits(input);
-    match g.isobands(breaks, lim) {
+    match g.isobands_with_limits(breaks, lim) {
         Ok(capped) => {
             assert_eq!(capped, full);
             assert!(!exceeds(out_vertices, lim.max_vertices()));
@@ -507,7 +508,7 @@ fuzz_target!(|input: Input| {
     }
 
     // Raw (unsorted, possibly non-finite) breaks fail validation with the exact index.
-    let raw = node_grid(w, h, &vals).isobands(&levels, limits(&input));
+    let raw = node_grid(w, h, &vals).isobands_with_limits(&levels, limits(&input));
     match break_error(&levels) {
         Some(err) => assert_eq!(raw, Err(err)),
         None => assert!(matches!(raw, Ok(_) | Err(Error::LimitExceeded { .. }))),

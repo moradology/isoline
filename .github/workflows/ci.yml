@@ -93,12 +93,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Packaged files exclude fuzz/ and CI config
+      - name: Packaged files exclude fuzz/, tests/fixtures/, and CI config
         shell: bash
         run: |
           set -euo pipefail
           cargo package --list --allow-dirty | tee files.txt
-          ! grep -E '^(fuzz/|\.github/)' files.txt
+          ! grep -E '^(fuzz/|\.github/|tests/fixtures/)' files.txt
+          cargo package --allow-dirty --no-verify
 
   fuzz-smoke:
     runs-on: ubuntu-latest
