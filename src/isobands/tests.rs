@@ -260,3 +260,12 @@ fn translated_grid_keeps_its_isoband() {
     assert_eq!(bands[0].polygons.len(), 1);
     assert_eq!(shoelace_2x_f64(&bands[0].polygons[0].exterior).abs(), 2.0);
 }
+
+#[test]
+fn empty_output_does_not_reserve_per_break_pair() {
+    let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0; 4]).unwrap();
+    let breaks: Vec<f64> = (1..=1_000_000).map(f64::from).collect();
+    let out = grid.isobands(&breaks, Limits::vertices(0)).unwrap();
+    assert!(out.is_empty());
+    assert_eq!(out.capacity(), 0);
+}

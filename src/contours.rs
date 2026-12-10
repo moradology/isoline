@@ -126,7 +126,7 @@ pub(crate) fn march(
     let h = grid.height;
     let mut budget = Budget::new(limits, true);
 
-    let mut out = Vec::with_capacity(levels.len());
+    let mut out = Vec::new();
     for &z in levels {
         let mut segs: Vec<Segment> = Vec::new();
         let mut adj: HashMap<EdgeKey, Vec<usize>> = HashMap::new();

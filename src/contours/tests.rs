@@ -231,3 +231,12 @@ fn vertex_cap_is_enforced_uniformly_across_extractors() {
     assert!(vgrid.isobands(&[0.5, 2.0], off).is_ok());
     assert!(pgrid.polygonize(off).is_ok());
 }
+
+#[test]
+fn empty_output_does_not_reserve_per_level() {
+    let grid = crate::NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0; 4]).unwrap();
+    let levels = vec![1.0; 1_000_000];
+    let out = grid.contours(&levels, crate::Limits::vertices(0)).unwrap();
+    assert!(out.is_empty());
+    assert_eq!(out.capacity(), 0);
+}

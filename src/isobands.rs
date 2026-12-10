@@ -77,7 +77,7 @@ pub(crate) fn march(
         }
     }
 
-    let mut out = Vec::with_capacity(breaks.len() - 1);
+    let mut out = Vec::new();
 
     for pair in breaks.windows(2) {
         let [lo, hi] = [pair[0], pair[1]];
