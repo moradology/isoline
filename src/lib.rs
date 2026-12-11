@@ -7,7 +7,7 @@ mod contours;
 mod error;
 #[cfg(feature = "geo-types")]
 mod geo;
-mod geom;
+pub mod geom;
 mod grid;
 mod isobands;
 mod limits;
