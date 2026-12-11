@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,7 +13,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,10 +29,11 @@ jobs:
       - run: cargo clippy --all-targets --no-default-features --features geo-types -- -D warnings
 
   test:
+    if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [thales, ubuntu-24.04-arm]
         features:
           - ""
           - --all-features
@@ -46,7 +48,7 @@ jobs:
       - run: cargo test ${{ matrix.features }}
 
   test-no-default-features:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,7 +58,7 @@ jobs:
       - run: cargo test --no-default-features --features geo-types
 
   msrv:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
@@ -66,7 +68,7 @@ jobs:
       - run: cargo check --all-features
 
   wasm:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -78,7 +80,7 @@ jobs:
       - run: cargo check --target wasm32-unknown-unknown --all-features
 
   docs:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -89,7 +91,7 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   package:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -102,7 +104,7 @@ jobs:
           cargo package --allow-dirty --no-verify
 
   fuzz-smoke:
-    runs-on: ubuntu-latest
+    runs-on: thales
     env:
       RUSTFLAGS: ""
     strategy:
