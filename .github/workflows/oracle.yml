@@ -3,6 +3,7 @@ name: Oracle
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   schedule:
     - cron: "17 5 * * 1"
@@ -26,3 +27,23 @@ jobs:
         run: diff -u tests/fixtures/gdal_oracle.txt "$RUNNER_TEMP/gdal_oracle.txt"
       - name: Differential test against the fresh fixture
         run: cargo test --test gdal_oracle
+      - name: Decode emitted vector tiles with mapbox-vector-tile and check topology
+        run: uv run --no-project --python 3.12 oracle/mvt.py
+  release-check:
+    name: Verify release candidate
+    needs: gdal
+    if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: thales
+    permissions:
+      contents: read
+    steps:
+      - name: Require a successful differential oracle on this revision
+        env:
+          RESULT: ${{ needs.gdal.result }}
+        run: test "$RESULT" = success
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the registry package without publishing
+        run: cargo publish --dry-run

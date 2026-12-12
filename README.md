@@ -95,3 +95,17 @@ No GeoTIFF I/O, no CRS reprojection, and no MVT decoder. If you only need standa
 ## License
 
 [MIT](https://github.com/moradology/isoline/blob/main/LICENSE)
+
+## Release verification
+
+Run the [oracle workflow](https://github.com/moradology/isoline/actions/workflows/oracle.yml)
+manually on the candidate revision before tagging. Require a successful
+**Verify release candidate** job on that same commit and its `v*` tag before
+publishing. The job requires the independent comparison to pass and runs
+`cargo publish --dry-run`. It does not publish.
+
+Keep reference versions pinned and inputs reproducible. When updating a
+reference, review fixture differences and document any tolerance or intentional
+deviation alongside the comparison.
+
+Run `uv run --no-project --python 3.12 oracle/mvt.py` to decode Rust vector tiles with mapbox-vector-tile. Check metadata and properties exactly, then compare clipped lines, holes and islands with Shapely in integer tile coordinates, independent of ring start and order.
