@@ -941,52 +941,118 @@ fn delta_i32(to: i32, from: i32) -> i32 {
     d.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// Liang-Barsky clip of a single segment `p0 -> p1` against `[min_x, min_y, max_x, max_y]`.
+/// Error-free transformation: `a + b == s + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+/// Error-free transformation: `a * b == p + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    (p, a.mul_add(b, -p))
+}
+
+/// Double-double addition `(a.0 + a.1) + (b.0 + b.1)`.
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s, e) = two_sum(a.0, b.0);
+    let (t, f) = two_sum(a.1, b.1);
+    let (s, e) = two_sum(s, e + t);
+    two_sum(s, e + f)
+}
+
+/// Exact power-of-two scaling factor (and its exact inverse) that keeps a coordinate group's
+/// magnitude within `[~2e-143, ~4.3e127]` so pairwise products never overflow or underflow.
+#[inline]
+fn axis_scale(max_abs: f64) -> (f64, f64) {
+    // 2^600 and 2^-600 are exact IEEE 754 f64 powers of two.
+    const SCALE_UP: f64 = f64::from_bits((1023u64 + 600) << 52);
+    const SCALE_DOWN: f64 = f64::from_bits((1023u64 - 600) << 52);
+    if max_abs > 1e100 {
+        (SCALE_DOWN, SCALE_UP)
+    } else if max_abs > 0.0 && max_abs < 1e-100 {
+        (SCALE_UP, SCALE_DOWN)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// Intersect the segment `(ax, ay) -> (bx, by)` with the line `X = x`, returning `y(x)`.
+///
+/// Evaluates `((ay * bx - by * ax) + x * (by - ay)) / (bx - ax)` using exact power-of-two
+/// scaling and double-double arithmetic so long-span segments (`|coord| >= 1e16` up to `f64::MAX`)
+/// and sub-`1e-30` boundary crossings neither cancel nor overflow/underflow.
+#[inline]
+fn intersect_axis(ax: f64, ay: f64, bx: f64, by: f64, x: f64) -> f64 {
+    if ax == x {
+        return ay;
+    }
+    if bx == x {
+        return by;
+    }
+    if ay == by {
+        return ay;
+    }
+    if ax == bx {
+        return 0.5 * ay + 0.5 * by;
+    }
+
+    let (sx, _) = axis_scale(ax.abs().max(bx.abs()).max(x.abs()));
+    let (sy, inv_sy) = axis_scale(ay.abs().max(by.abs()));
+
+    let ax_s = ax * sx;
+    let bx_s = bx * sx;
+    let x_s = x * sx;
+    let ay_s = ay * sy;
+    let by_s = by * sy;
+
+    let d1 = dd_add(two_prod(ay_s, bx_s), two_prod(-by_s, ax_s));
+    let d2 = dd_add(two_prod(x_s, by_s), two_prod(-x_s, ay_s));
+    let num = dd_add(d1, d2);
+    let den = two_sum(bx_s, -ax_s);
+
+    let q1 = num.0 / den.0;
+    let p = two_prod(q1, den.0);
+    let r = dd_add(num, (-p.0, -p.1));
+    let r = dd_add(r, (-q1 * den.1, 0.0));
+    let y = (q1 + (r.0 + r.1) / den.0) * inv_sy;
+
+    y.clamp(ay.min(by), ay.max(by))
+}
+
+/// Clip a single segment `p0 -> p1` against `[min_x, min_y, max_x, max_y]` by sequential
+/// half-plane clipping with [`ClipEdge::intersect`].
 fn clip_segment_rect(
-    p0: [f64; 2],
-    p1: [f64; 2],
+    mut p0: [f64; 2],
+    mut p1: [f64; 2],
     min_x: f64,
     min_y: f64,
     max_x: f64,
     max_y: f64,
 ) -> Option<([f64; 2], [f64; 2])> {
-    let dx = p1[0] - p0[0];
-    let dy = p1[1] - p0[1];
-    let mut t0 = 0.0f64;
-    let mut t1 = 1.0f64;
-    for (p, q) in [
-        (-dx, p0[0] - min_x),
-        (dx, max_x - p0[0]),
-        (-dy, p0[1] - min_y),
-        (dy, max_y - p0[1]),
+    if !is_finite_point(p0) || !is_finite_point(p1) {
+        return None;
+    }
+    for edge in [
+        ClipEdge::Left(min_x),
+        ClipEdge::Right(max_x),
+        ClipEdge::Top(min_y),
+        ClipEdge::Bottom(max_y),
     ] {
-        if p == 0.0 {
-            if q < 0.0 {
-                return None;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return None;
-                }
-                if r > t0 {
-                    t0 = r;
-                }
-            } else {
-                if r < t0 {
-                    return None;
-                }
-                if r < t1 {
-                    t1 = r;
-                }
-            }
+        let in0 = edge.inside(p0);
+        let in1 = edge.inside(p1);
+        match (in0, in1) {
+            (true, true) => {}
+            (false, false) => return None,
+            (true, false) => p1 = edge.intersect(p0, p1),
+            (false, true) => p0 = edge.intersect(p0, p1),
         }
     }
-    Some((
-        [p0[0] + t0 * dx, p0[1] + t0 * dy],
-        [p0[0] + t1 * dx, p0[1] + t1 * dy],
-    ))
+    Some((p0, p1))
 }
 
 #[derive(Clone, Copy)]
@@ -1011,24 +1077,8 @@ impl ClipEdge {
     #[inline]
     fn intersect(self, a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
         match self {
-            Self::Left(x) | Self::Right(x) => {
-                let dx = b[0] - a[0];
-                let t = if dx.abs() <= 1e-30 {
-                    0.5
-                } else {
-                    ((x - a[0]) / dx).clamp(0.0, 1.0)
-                };
-                [x, a[1] + t * (b[1] - a[1])]
-            }
-            Self::Top(y) | Self::Bottom(y) => {
-                let dy = b[1] - a[1];
-                let t = if dy.abs() <= 1e-30 {
-                    0.5
-                } else {
-                    ((y - a[1]) / dy).clamp(0.0, 1.0)
-                };
-                [a[0] + t * (b[0] - a[0]), y]
-            }
+            Self::Left(x) | Self::Right(x) => [x, intersect_axis(a[0], a[1], b[0], b[1], x)],
+            Self::Top(y) | Self::Bottom(y) => [intersect_axis(a[1], a[0], b[1], b[0], y), y],
         }
     }
 }
