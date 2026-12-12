@@ -48,6 +48,62 @@ pub(crate) enum CellEdge {
     Left,
 }
 
+/// Sign of the bilinear asymptotic decider. Exact ties connect TL to BR.
+fn saddle_connected([tl, tr, br, bl]: [f64; 4], z: f64) -> bool {
+    let ac = (tl - z) * (br - z);
+    let bd = (tr - z) * (bl - z);
+    // For normal products each side has two rounded differences and one
+    // multiplication. Subnormal differences of binary64 inputs are exact.
+    // Leave a conservative margin for all six roundings.
+    if ac.is_normal() && bd.is_normal() && (ac - bd).abs() > 8.0 * f64::EPSILON * ac.max(bd) {
+        return ac > bd;
+    }
+    exact_saddle([tl, tr, br, bl], z)
+}
+
+/// Expand the determinant before subtracting the level so even a rounded
+/// difference or an overflowing product cannot turn a near tie into a tie.
+#[cold]
+fn exact_saddle([tl, tr, br, bl]: [f64; 4], z: f64) -> bool {
+    // Every finite value is a signed integer times 2^(shift - 1074).
+    fn parts(x: f64) -> (u128, usize) {
+        let bits = x.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as usize;
+        let fraction = bits & ((1 << 52) - 1);
+        let hidden = u64::from(exp != 0) << 52;
+        (u128::from(hidden | fraction), exp.saturating_sub(1))
+    }
+
+    // Six signed products in units of 2^-2148. The maximum shift is
+    // 2*2045 and each product has at most 106 bits. Base 2^30 leaves
+    // room in i64 for six chunks shifted by up to 29 bits plus carry.
+    const WIDTH: usize = 30;
+    let mut digits = [0_i64; (4090_usize + 106).div_ceil(WIDTH)];
+    for (x, y) in [(tl, br), (-tr, bl), (z, tr), (z, bl), (-z, tl), (-z, br)] {
+        let (a, i) = parts(x);
+        let (b, j) = parts(y);
+        let mut product = a * b;
+        let sign = if x.is_sign_negative() == y.is_sign_negative() {
+            1
+        } else {
+            -1
+        };
+        let mut index = (i + j) / WIDTH;
+        let offset = (i + j) % WIDTH;
+        while product != 0 {
+            let chunk = (product & ((1 << WIDTH) - 1)) as i64;
+            digits[index] += sign * (chunk << offset);
+            product >>= WIDTH;
+            index += 1;
+        }
+    }
+    // Arithmetic right shift propagates a borrow for negative sums.
+    digits
+        .into_iter()
+        .fold(0_i64, |carry, digit| (carry + digit) >> WIDTH)
+        >= 0
+}
+
 /// Directed isoline segments with the high side on the right in grid coordinates.
 pub(super) fn level_segments(
     mask: u8,
@@ -55,20 +111,7 @@ pub(super) fn level_segments(
     z: f64,
     mut emit: impl FnMut(CellEdge, CellEdge),
 ) {
-    // Bilinear asymptotic decider. An exact tie connects TL to BR.
-    let tl_br_connected = || {
-        let [a, b, c, d] = [tl, tr, br, bl].map(|v| (v - z).abs());
-        let (ac, bd) = (a * c, b * d);
-        if ac == bd && (ac == 0.0 || ac.is_infinite()) {
-            // Compare the products as ratios if they both underflowed or overflowed.
-            if a == 0.0 || c == 0.0 {
-                return b == 0.0 || d == 0.0;
-            }
-            a / b >= d / c
-        } else {
-            ac >= bd
-        }
-    };
+    let tl_br_connected = || saddle_connected([tl, tr, br, bl], z);
     match mask {
         1 => emit(CellEdge::Left, CellEdge::Bottom),
         14 => emit(CellEdge::Bottom, CellEdge::Left),
