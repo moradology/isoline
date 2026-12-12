@@ -269,3 +269,46 @@ fn edge_slots_preserves_indices_at_and_above_u32_max() {
     assert_eq!(slots.single(), None);
     assert_eq!(slots.0, [at_u32_max, above_u32_max]);
 }
+
+#[test]
+fn nearly_equal_diagonals_preserve_saddle_topology() {
+    // (n - 1)(n + 1) < n², although both products round to n².
+    let n = 134_217_728.0;
+    for scale in [1.0, 2.0_f64.powi(-600), 2.0_f64.powi(600)] {
+        for (values, reflected) in [
+            ([n - 1.0, -n, -n, n + 1.0], false),
+            ([-n, n - 1.0, n + 1.0, -n], true),
+        ] {
+            let grid =
+                NodeGrid::vertices([0., 0., 1., 1.], 2, 2, values.map(|v| v * scale).to_vec())
+                    .unwrap();
+            let lines = &grid.contours(&[0.]).unwrap()[0].lines;
+            assert_eq!(lines.len(), 2);
+            let top = lines
+                .iter()
+                .find(|line| line.iter().any(|p| p[1] == 1.))
+                .unwrap();
+            assert!(top.iter().any(|p| p[0] == if reflected { 1. } else { 0. }));
+            let bands = grid.isobands(&[0., (n + 2.) * scale]).unwrap();
+            assert_eq!(bands[0].polygons.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn saddle_accounts_for_rounding_when_subtracting_level() {
+    let tiny = f64::from_bits(1);
+    for v in [1.0, f64::MAX] {
+        let corners = [v, -v, v, -v];
+        // At zero the diagonals tie. Raising the level makes the
+        // negative diagonal dominant even when v - tiny rounds to v.
+        assert!(super::saddle_connected(corners, 0.));
+        assert!(!super::saddle_connected(corners, tiny));
+        assert!(super::saddle_connected(corners, -tiny));
+    }
+    assert!(super::saddle_connected([tiny, -tiny, tiny, -tiny], 0.));
+    assert!(!super::saddle_connected(
+        [tiny, -tiny, tiny, -2. * tiny],
+        0.
+    ));
+}
