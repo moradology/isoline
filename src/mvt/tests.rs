@@ -869,3 +869,45 @@ fn push_in_bbox_handles_extreme_finite_bboxes() {
         vec![vec![[0, 2048], [2048, 2048]]]
     );
 }
+
+#[test]
+fn clip_segment_and_edge_intersect_avoid_cancellation_and_overflow() {
+    // 1. Long-span horizontal and diagonal segments previously collapsed or dropped due to
+    //    parametric Liang-Barsky `t0 == t1 == 0.5` and `p1 - p0` overflow.
+    assert_eq!(
+        clip_segment_rect(
+            [-1e20, 2000.0],
+            [1e20, 2000.0],
+            -64.0,
+            -64.0,
+            4160.0,
+            4160.0
+        ),
+        Some(([-64.0, 2000.0], [4160.0, 2000.0]))
+    );
+    assert_eq!(
+        clip_segment_rect([-1e20, -1e20], [1e20, 1e20], -64.0, -64.0, 4160.0, 4160.0),
+        Some(([-64.0, -64.0], [4160.0, 4160.0]))
+    );
+    assert_eq!(
+        clip_segment_rect(
+            [-1e308, -1e308],
+            [1e308, 1e308],
+            -64.0,
+            -64.0,
+            4160.0,
+            4160.0
+        ),
+        Some(([-64.0, -64.0], [4160.0, 4160.0]))
+    );
+
+    // 2. Sub-1e-30 crossing at x = 0.0 previously snapped to midpoint t = 0.5 (y = 1600.0)
+    //    instead of exact t = 0.1 (y = 400.0).
+    let p = ClipEdge::Left(0.0).intersect([-1e-35, 100.0], [9e-35, 3100.0]);
+    assert_eq!(p[0], 0.0);
+    assert!((p[1] - 400.0).abs() <= 1e-12, "got y = {}", p[1]);
+
+    // 3. Long-span polygon edge intersection at x = 4160.0 previously cancelled to y = 0.0.
+    let q = ClipEdge::Right(4160.0).intersect([-1e20, -1e20], [1e20, 1e20]);
+    assert_eq!(q, [4160.0, 4160.0]);
+}
