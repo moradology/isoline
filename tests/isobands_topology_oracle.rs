@@ -273,3 +273,196 @@ fn seeded_threshold_tie_isobands_are_simple_and_conserve_area() {
             .join("\n")
     );
 }
+
+/// Extreme world-coordinate scale oracle (locks down #33):
+/// Scaling the bounding box by an exact power of two (`2^530 ≈ 1.4e159` and `2^-530 ≈ 7.2e-160`)
+/// must produce the exact same isoband polygon count, ring structure, RFC 7946 winding, and
+/// coordinate-normalized geometry as the unit-scale reference grid without shoelace overflow
+/// (`±inf`/`NaN`) or underflow (`0.0`).
+#[test]
+fn isobands_extreme_world_scale_oracle() {
+    let vals = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 2.0, 2.0, 0.0, //
+        0.0, 2.0, 0.2, 2.0, 0.0, //
+        0.0, 2.0, 2.0, 2.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+    ];
+    let breaks = [0.0, 1.0, 3.0];
+
+    let unit_grid = NodeGrid::vertices([0.0, 0.0, 4.0, 4.0], 5, 5, &vals).unwrap();
+    let unit_bands = unit_grid
+        .isobands_with_limits(&breaks, Limits::UNLIMITED)
+        .unwrap();
+    // Confirm the reference fixture has both an exterior and an interior hole on band [1, 3).
+    let ref_ring_band = &unit_bands[1];
+    assert_eq!(ref_ring_band.polygons.len(), 1);
+    assert_eq!(ref_ring_band.polygons[0].holes.len(), 1);
+
+    for scale in [2.0_f64.powi(530), 2.0_f64.powi(-530)] {
+        let bbox = [0.0, 0.0, 4.0 * scale, 4.0 * scale];
+        let scaled_grid = NodeGrid::vertices(bbox, 5, 5, &vals).unwrap();
+        let scaled_bands = scaled_grid
+            .isobands_with_limits(&breaks, Limits::UNLIMITED)
+            .unwrap();
+        assert_eq!(
+            scaled_bands.len(),
+            unit_bands.len(),
+            "band count mismatch at scale={scale:e}"
+        );
+
+        let mut normalized_total_area = 0.0;
+        for (sb, ub) in scaled_bands.iter().zip(unit_bands.iter()) {
+            assert_eq!(
+                sb.polygons.len(),
+                ub.polygons.len(),
+                "polygon count mismatch for band [{}, {}) at scale={scale:e}",
+                sb.lower,
+                sb.upper
+            );
+            for (sp, up) in sb.polygons.iter().zip(ub.polygons.iter()) {
+                assert_eq!(
+                    sp.holes.len(),
+                    up.holes.len(),
+                    "hole count mismatch for band [{}, {}) at scale={scale:e}",
+                    sb.lower,
+                    sb.upper
+                );
+                let norm_poly = Polygon {
+                    exterior: sp
+                        .exterior
+                        .iter()
+                        .map(|&[x, y]| [x / scale, y / scale])
+                        .collect(),
+                    holes: sp
+                        .holes
+                        .iter()
+                        .map(|h| h.iter().map(|&[x, y]| [x / scale, y / scale]).collect())
+                        .collect(),
+                };
+                for &[x, y] in norm_poly
+                    .exterior
+                    .iter()
+                    .chain(norm_poly.holes.iter().flatten())
+                {
+                    assert!(
+                        x.is_finite() && y.is_finite(),
+                        "non-finite vertex at scale={scale:e}: [{x}, {y}]"
+                    );
+                }
+                let area = check_polygon(&norm_poly).unwrap_or_else(|e| {
+                    panic!(
+                        "scaled polygon invalid at scale={scale:e} band [{}, {}): {e}",
+                        sb.lower, sb.upper
+                    )
+                });
+                let ref_area = check_polygon(up).unwrap();
+                assert!(
+                    (area - ref_area).abs() < 1e-12,
+                    "normalized area mismatch at scale={scale:e}: got={area} want={ref_area}"
+                );
+                let rings_match = |got: &[[f64; 2]], want: &[[f64; 2]], label: &str| {
+                    assert_eq!(
+                        got.len(),
+                        want.len(),
+                        "{label} vertex count mismatch at scale={scale:e}"
+                    );
+                    for (idx, (&[gx, gy], &[wx, wy])) in got.iter().zip(want.iter()).enumerate() {
+                        assert!(
+                            (gx - wx).abs() <= 1e-12 && (gy - wy).abs() <= 1e-12,
+                            "{label}[{idx}] geometry mismatch at scale={scale:e}: got=[{gx}, {gy}] want=[{wx}, {wy}]"
+                        );
+                    }
+                };
+                rings_match(&norm_poly.exterior, &up.exterior, "exterior");
+                for (hi, (gh, wh)) in norm_poly.holes.iter().zip(up.holes.iter()).enumerate() {
+                    rings_match(gh, wh, &format!("hole[{hi}]"));
+                }
+                normalized_total_area += area;
+            }
+        }
+        assert!(
+            (normalized_total_area - 16.0).abs() < 1e-12,
+            "total normalized area at scale={scale:e}: got={normalized_total_area} want=16.0"
+        );
+    }
+}
+
+/// Extreme-span & subnormal contour interpolation oracle (locks down #43):
+/// Across huge (`[-f64::MAX, f64::MAX]`, `[1e307, 2e307]`), subnormal (`[-1e-320, 1e-320]`),
+/// and tight near-equal (`[1e15, 1e15 + 1.0]`) value ranges, every contour vertex must be
+/// finite, lie strictly within the grid bbox, and move monotonically with threshold level.
+#[test]
+fn contours_extreme_and_subnormal_interpolation_oracle() {
+    // 2x2 ramp: left column = lo, right column = hi -> vertical contour at x = (level - lo)/(hi - lo).
+    let cases: &[(&str, f64, f64, &[f64])] = &[
+        (
+            "full_f64_max_span",
+            -f64::MAX,
+            f64::MAX,
+            &[-0.5 * f64::MAX, 0.0, 0.5 * f64::MAX],
+        ),
+        (
+            "near_overflow_positive",
+            1.0e307,
+            2.0e307,
+            &[1.25e307, 1.5e307, 1.75e307],
+        ),
+        (
+            "subnormal_span",
+            -1.0e-320,
+            1.0e-320,
+            &[-5.0e-321, 0.0, 5.0e-321],
+        ),
+        (
+            "tight_large_offset",
+            1.0e15,
+            1.0e15 + 4.0,
+            &[1.0e15 + 1.0, 1.0e15 + 2.0, 1.0e15 + 3.0],
+        ),
+    ];
+
+    for &(name, lo, hi, levels) in cases {
+        let vals = [lo, hi, lo, hi];
+        let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &vals).unwrap();
+        let contours = grid.contours(levels).unwrap();
+        assert_eq!(contours.len(), levels.len(), "{name}: contour count");
+
+        let expected_xs = [0.25_f64, 0.5, 0.75];
+        for ((c, &lvl), &want_x) in contours.iter().zip(levels.iter()).zip(expected_xs.iter()) {
+            assert_eq!(
+                c.lines.len(),
+                1,
+                "{name}: expected 1 contour segment at level {lvl:e}, got {}",
+                c.lines.len()
+            );
+            let line = &c.lines[0];
+            assert_eq!(
+                line.len(),
+                2,
+                "{name}: expected 2 endpoints at level {lvl:e}, got {:?}",
+                line
+            );
+            for &[x, y] in line {
+                assert!(
+                    x.is_finite() && y.is_finite(),
+                    "{name} lvl={lvl:e}: non-finite vertex [{x}, {y}]"
+                );
+                assert!(
+                    (x - want_x).abs() <= 1e-12,
+                    "{name} lvl={lvl:e}: x={x} != expected {want_x}"
+                );
+                assert!(
+                    (0.0..=1.0).contains(&y),
+                    "{name} lvl={lvl:e}: y={y} out of [0, 1]"
+                );
+            }
+            let y_min = line[0][1].min(line[1][1]);
+            let y_max = line[0][1].max(line[1][1]);
+            assert!(
+                y_min.abs() <= 1e-12 && (y_max - 1.0).abs() <= 1e-12,
+                "{name} lvl={lvl:e}: segment does not span y=[0, 1]: {line:?}"
+            );
+        }
+    }
+}
