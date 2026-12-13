@@ -312,3 +312,42 @@ fn saddle_accounts_for_rounding_when_subtracting_level() {
         0.
     ));
 }
+
+#[test]
+fn threshold_tie_ridges_do_not_emit_degenerate_loops_or_spikes() {
+    // 2-node ridge at exact contour level surrounded by lower values.
+    let ridge = NodeGrid::vertices(
+        [0.0, 0.0, 3.0, 2.0],
+        4,
+        3,
+        vec![
+            0.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 0.0, //
+        ],
+    )
+    .unwrap();
+    assert!(ridge.contours(&[1.0]).unwrap().is_empty());
+
+    // Real contour loop with an attached threshold-tie spike at z=1.0.
+    let spiked = NodeGrid::vertices(
+        [0.0, 0.0, 4.0, 3.0],
+        5,
+        4,
+        vec![
+            0.0, 0.0, 0.0, 0.0, 0.0, //
+            0.0, 2.0, 1.0, 1.0, 0.0, //
+            0.0, 2.0, 0.0, 0.0, 0.0, //
+            0.0, 0.0, 0.0, 0.0, 0.0, //
+        ],
+    )
+    .unwrap();
+    let res = spiked.contours(&[1.0]).unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].lines.len(), 1);
+    let ring = &res[0].lines[0];
+    assert!(ring.len() >= 4);
+    assert_eq!(ring.first(), ring.last());
+    assert!(!ring.windows(3).any(|w| w[0] == w[2]));
+    assert_ne!(ring[1], ring[ring.len() - 2]);
+}

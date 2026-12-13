@@ -387,8 +387,50 @@ fn walk_chain(
         pts.push(cur_pt);
         budget.charge_vertices(1)?;
     }
-    pts.dedup();
-    Ok(pts)
+    Ok(clean_chain(pts))
+}
+
+/// Collapse consecutive duplicate vertices and 180-degree backtracking spikes
+/// (`A -> B -> A`, including across the closing seam of closed loops) that arise
+/// when a contour level equals adjacent grid nodes along a zero-width ridge.
+fn clean_chain(pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if clean.last() == Some(&p) {
+            continue;
+        }
+        if clean.len() >= 2 && clean[clean.len() - 2] == p {
+            clean.pop();
+            continue;
+        }
+        clean.push(p);
+    }
+
+    if clean.len() >= 2 && clean.first() == clean.last() {
+        clean.pop();
+        let mut start = 0usize;
+        let mut end = clean.len();
+        while end - start >= 2 {
+            if clean[start] == clean[end - 1] {
+                end -= 1;
+            } else if end - start >= 3 && clean[start + 1] == clean[end - 1] {
+                start += 1;
+            } else if end - start >= 3 && clean[start] == clean[end - 2] {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        if end - start < 3 {
+            return Vec::new();
+        }
+        let mut ring = Vec::with_capacity(end - start + 1);
+        ring.extend_from_slice(&clean[start..end]);
+        ring.push(clean[start]);
+        return ring;
+    }
+
+    if clean.len() < 2 { Vec::new() } else { clean }
 }
 
 fn chain_segments(
