@@ -1474,38 +1474,12 @@ fn encode_polygons_with(
         if rings.is_empty() {
             continue;
         }
-        let (ext_components, sanitized_holes): (Vec<_>, Vec<_>) =
-            split_clip_bridge_rings(rings, min_b as i32, max_b as i32, &mut seen_scratch)
-                .into_iter()
-                .partition(|ring| shoelace_2x_i128(ring) > 0);
-
-        if ext_components.len() == 1 {
-            emit_ring_cmds(&ext_components[0], &mut cmds, &mut cx, &mut cy);
-            for hole in &sanitized_holes {
+        let candidate_rings =
+            split_clip_bridge_rings(rings, min_b as i32, max_b as i32, &mut seen_scratch);
+        for (ext_c, holes) in topology::validate_and_repair_int_rings(candidate_rings) {
+            emit_ring_cmds(&ext_c, &mut cmds, &mut cx, &mut cy);
+            for hole in &holes {
                 emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
-            }
-        } else {
-            // Multiple disjoint exterior components: assign each hole to the exterior component
-            // that contains all of its vertices (interior or boundary), falling back to any
-            // vertex inside/on the boundary so integer-snapped holes are never silently dropped.
-            let mut hole_owner: Vec<Option<usize>> = vec![None; sanitized_holes.len()];
-            for (hi, hole) in sanitized_holes.iter().enumerate() {
-                hole_owner[hi] = ext_components
-                    .iter()
-                    .position(|ext_c| hole.iter().all(|&p| point_in_or_on_int_ring(p, ext_c)))
-                    .or_else(|| {
-                        ext_components.iter().position(|ext_c| {
-                            hole.iter().any(|&p| point_in_or_on_int_ring(p, ext_c))
-                        })
-                    });
-            }
-            for (ei, ext_c) in ext_components.iter().enumerate() {
-                emit_ring_cmds(ext_c, &mut cmds, &mut cx, &mut cy);
-                for (hi, hole) in sanitized_holes.iter().enumerate() {
-                    if hole_owner[hi] == Some(ei) {
-                        emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
-                    }
-                }
             }
         }
     }
@@ -1767,6 +1741,7 @@ fn split_clip_bridge_rings(
     out
 }
 
+#[cfg(test)]
 fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
     let n = ring.len();
     let px = f64::from(pt[0]);
@@ -1823,6 +1798,8 @@ fn emit_ring_cmds(ring: &[[i32; 2]], cmds: &mut Vec<u32>, cx: &mut i32, cy: &mut
     // ClosePath(1): cursor remains at `ring.last()` per MVT 2.1 §4.3.4!
     cmds.push(command_integer(CMD_CLOSE_PATH, 1));
 }
+
+mod topology;
 
 #[cfg(test)]
 mod tests;

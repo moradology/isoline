@@ -524,7 +524,6 @@ fn mvt_narrow_mouthed_bay_stays_open_as_hole_not_solid_exterior() {
 /// outside its exterior diagonal (`y = 2.2` at `x = 4`), causing the hole to cross the exterior
 /// while both individual rings stay simple.
 #[test]
-#[ignore = "tracks #49: MVT quantization moves hole vertex outside exterior"]
 fn mvt_quantization_hole_stays_inside_exterior_49() {
     let exterior = vec![
         [1.0, 1.0],
