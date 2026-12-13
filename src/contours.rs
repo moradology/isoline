@@ -202,17 +202,28 @@ pub(super) fn level_segments(
     }
 }
 
-struct Segment {
-    e0: EdgeKey,
-    p0: [f64; 2],
-    e1: EdgeKey,
-    p1: [f64; 2],
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ContourVertex {
+    Corner { row: u32, col: u32 },
+    Edge(EdgeKey),
 }
 
-/// Inline 2-slot segment adjacency for a grid edge.
+struct DirSeg {
+    u: ContourVertex,
+    v: ContourVertex,
+    pu: [f64; 2],
+    pv: [f64; 2],
+    /// Position in `(col_f, row_f)` Y-down grid index space for rightmost-turn disambiguation.
+    gu: [f64; 2],
+    gv: [f64; 2],
+}
+
+/// Inline 2-slot outgoing segment adjacency for a contour vertex.
 ///
-/// Every marching-squares grid edge is shared by at most two adjacent cells, so storing up to
-/// two segment indices inline eliminates millions of per-edge `Vec` heap allocations.
+/// Every grid edge has at most 1 outgoing contour half-edge, and every grid corner has at
+/// most 2 outgoing non-degenerate contour half-edges (at most two `< z` to `>= z` transitions
+/// around its 4-neighbor cycle). Storing up to two segment indices inline eliminates per-vertex
+/// `Vec` heap allocations.
 ///
 /// Uses `usize` indices so segment counts on 64-bit grids cannot collide with `EMPTY` or wrap.
 #[derive(Clone, Copy)]
@@ -236,28 +247,114 @@ impl EdgeSlots {
             debug_assert_eq!(
                 self.0[1],
                 Self::EMPTY,
-                "grid edge shared by more than two contour segments"
+                "contour vertex has more than two outgoing segments"
             );
             self.0[1] = seg;
         }
     }
 
     #[inline]
-    fn single(self) -> Option<usize> {
-        (self.0[0] != Self::EMPTY && self.0[1] == Self::EMPTY).then_some(self.0[0])
+    fn len(self) -> usize {
+        usize::from(self.0[0] != Self::EMPTY) + usize::from(self.0[1] != Self::EMPTY)
     }
 
     #[inline]
-    fn next_unvisited(self, visited: &[bool]) -> Option<usize> {
-        let a = self.0[0];
-        if a != Self::EMPTY && !visited[a] {
-            return Some(a);
+    fn as_slice(&self) -> &[usize] {
+        &self.0[..self.len()]
+    }
+
+    #[inline]
+    fn remove_matching(&mut self, pred: impl Fn(usize) -> bool) -> Option<usize> {
+        if self.0[0] != Self::EMPTY && pred(self.0[0]) {
+            let removed = self.0[0];
+            self.0[0] = self.0[1];
+            self.0[1] = Self::EMPTY;
+            return Some(removed);
         }
-        let b = self.0[1];
-        if b != Self::EMPTY && !visited[b] {
-            return Some(b);
+        if self.0[1] != Self::EMPTY && pred(self.0[1]) {
+            let removed = self.0[1];
+            self.0[1] = Self::EMPTY;
+            return Some(removed);
         }
         None
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn single(self) -> Option<usize> {
+        (self.0[0] != Self::EMPTY && self.0[1] == Self::EMPTY).then_some(self.0[0])
+    }
+}
+
+struct ContourScratch {
+    segs: Vec<DirSeg>,
+    canceled: Vec<bool>,
+    out_adj: HashMap<ContourVertex, EdgeSlots>,
+    in_deg: HashMap<ContourVertex, usize>,
+    visited: Vec<bool>,
+    open_starts: Vec<(ContourVertex, usize)>,
+    junctions: HashMap<ContourVertex, usize>,
+}
+
+impl ContourScratch {
+    fn new() -> Self {
+        Self {
+            segs: Vec::new(),
+            canceled: Vec::new(),
+            out_adj: HashMap::new(),
+            in_deg: HashMap::new(),
+            visited: Vec::new(),
+            open_starts: Vec::new(),
+            junctions: HashMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.segs.clear();
+        self.canceled.clear();
+        self.out_adj.clear();
+        self.in_deg.clear();
+    }
+
+    #[inline]
+    fn push_seg(
+        &mut self,
+        u: ContourVertex,
+        v: ContourVertex,
+        pu: [f64; 2],
+        pv: [f64; 2],
+        gu: [f64; 2],
+        gv: [f64; 2],
+    ) {
+        if u == v {
+            return;
+        }
+        // Cancel exact antiparallel half-edges (e.g. both sides of a zero-width
+        // threshold-equal ridge, spike, or bridge between two lobes) before chaining.
+        if let Some(rev_slots) = self.out_adj.get_mut(&v)
+            && let Some(rev_idx) = rev_slots.remove_matching(|idx| self.segs[idx].v == u)
+        {
+            self.canceled[rev_idx] = true;
+            if let Some(deg) = self.in_deg.get_mut(&u) {
+                *deg -= 1;
+            }
+            return;
+        }
+        let idx = self.segs.len();
+        self.segs.push(DirSeg {
+            u,
+            v,
+            pu,
+            pv,
+            gu,
+            gv,
+        });
+        self.canceled.push(false);
+        self.out_adj
+            .entry(u)
+            .and_modify(|s| s.push(idx))
+            .or_insert_with(|| EdgeSlots::new(idx));
+        *self.in_deg.entry(v).or_insert(0) += 1;
     }
 }
 
@@ -276,15 +373,11 @@ pub(crate) fn march<T: Scalar>(
     let h = grid.height;
     let mut budget = Budget::new(limits, true);
 
-    let mut segs: Vec<Segment> = Vec::new();
-    let mut adj: HashMap<EdgeKey, EdgeSlots> = HashMap::new();
-    let mut visited: Vec<bool> = Vec::new();
-    let mut open_starts: Vec<(EdgeKey, usize)> = Vec::new();
+    let mut scratch = ContourScratch::new();
     let mut out = Vec::new();
 
     for &z in levels {
-        segs.clear();
-        adj.clear();
+        scratch.clear();
 
         let edge_vertex = |axis_edge: CellEdge,
                            c: usize,
@@ -293,15 +386,20 @@ pub(crate) fn march<T: Scalar>(
                            tr: f64,
                            br: f64,
                            bl: f64|
-         -> (EdgeKey, [f64; 2]) {
-            match axis_edge {
+         -> (ContourVertex, [f64; 2], [f64; 2]) {
+            let (ek, p0, p1, g0, g1, v0, v1) = match axis_edge {
                 CellEdge::Top => (
                     EdgeKey {
                         axis: EdgeAxis::H,
                         row: r as u32,
                         col: c as u32,
                     },
-                    interp_edge(grid.node_xy(c, r), tl, grid.node_xy(c + 1, r), tr, z),
+                    grid.node_xy(c, r),
+                    grid.node_xy(c + 1, r),
+                    [c as f64, r as f64],
+                    [(c + 1) as f64, r as f64],
+                    tl,
+                    tr,
                 ),
                 CellEdge::Right => (
                     EdgeKey {
@@ -309,13 +407,12 @@ pub(crate) fn march<T: Scalar>(
                         row: r as u32,
                         col: (c + 1) as u32,
                     },
-                    interp_edge(
-                        grid.node_xy(c + 1, r),
-                        tr,
-                        grid.node_xy(c + 1, r + 1),
-                        br,
-                        z,
-                    ),
+                    grid.node_xy(c + 1, r),
+                    grid.node_xy(c + 1, r + 1),
+                    [(c + 1) as f64, r as f64],
+                    [(c + 1) as f64, (r + 1) as f64],
+                    tr,
+                    br,
                 ),
                 CellEdge::Bottom => (
                     EdgeKey {
@@ -323,13 +420,12 @@ pub(crate) fn march<T: Scalar>(
                         row: (r + 1) as u32,
                         col: c as u32,
                     },
-                    interp_edge(
-                        grid.node_xy(c, r + 1),
-                        bl,
-                        grid.node_xy(c + 1, r + 1),
-                        br,
-                        z,
-                    ),
+                    grid.node_xy(c, r + 1),
+                    grid.node_xy(c + 1, r + 1),
+                    [c as f64, (r + 1) as f64],
+                    [(c + 1) as f64, (r + 1) as f64],
+                    bl,
+                    br,
                 ),
                 CellEdge::Left => (
                     EdgeKey {
@@ -337,9 +433,39 @@ pub(crate) fn march<T: Scalar>(
                         row: r as u32,
                         col: c as u32,
                     },
-                    interp_edge(grid.node_xy(c, r), tl, grid.node_xy(c, r + 1), bl, z),
+                    grid.node_xy(c, r),
+                    grid.node_xy(c, r + 1),
+                    [c as f64, r as f64],
+                    [c as f64, (r + 1) as f64],
+                    tl,
+                    bl,
                 ),
+            };
+            if v0 == z {
+                return (
+                    ContourVertex::Corner {
+                        row: g0[1] as u32,
+                        col: g0[0] as u32,
+                    },
+                    p0,
+                    g0,
+                );
             }
+            if v1 == z {
+                return (
+                    ContourVertex::Corner {
+                        row: g1[1] as u32,
+                        col: g1[0] as u32,
+                    },
+                    p1,
+                    g1,
+                );
+            }
+            (
+                ContourVertex::Edge(ek),
+                interp_edge(p0, v0, p1, v1, z),
+                interp_edge(g0, v0, g1, v1, z),
+            )
         };
 
         for r in 0..h - 1 {
@@ -362,35 +488,21 @@ pub(crate) fn march<T: Scalar>(
                     continue;
                 }
 
-                let before = segs.len();
-                let mut push_pair = |ea: CellEdge, eb: CellEdge| {
-                    let (k0, p0) = edge_vertex(ea, c, r, tl, tr, br, bl);
-                    let (k1, p1) = edge_vertex(eb, c, r, tl, tr, br, bl);
-                    let idx = segs.len();
-                    segs.push(Segment {
-                        e0: k0,
-                        p0,
-                        e1: k1,
-                        p1,
-                    });
-                    adj.entry(k0)
-                        .and_modify(|s| s.push(idx))
-                        .or_insert_with(|| EdgeSlots::new(idx));
-                    adj.entry(k1)
-                        .and_modify(|s| s.push(idx))
-                        .or_insert_with(|| EdgeSlots::new(idx));
-                };
-
-                level_segments(mask, [tl, tr, br, bl], z, &mut push_pair);
-                budget.charge_edges(segs.len() - before)?;
+                let before = scratch.segs.len();
+                level_segments(mask, [tl, tr, br, bl], z, |ea, eb| {
+                    let (u, pu, gu) = edge_vertex(ea, c, r, tl, tr, br, bl);
+                    let (v, pv, gv) = edge_vertex(eb, c, r, tl, tr, br, bl);
+                    scratch.push_seg(u, v, pu, pv, gu, gv);
+                });
+                budget.charge_edges(scratch.segs.len() - before)?;
             }
         }
 
-        if segs.is_empty() {
+        if scratch.segs.is_empty() {
             continue;
         }
 
-        let lines = chain_segments(&segs, &adj, &mut visited, &mut open_starts, &mut budget)?;
+        let lines = chain_segments(&mut scratch, &mut budget)?;
         if !lines.is_empty() {
             out.push(Contour { level: z, lines });
         }
@@ -399,133 +511,162 @@ pub(crate) fn march<T: Scalar>(
     Ok(out)
 }
 
-fn walk_chain(
-    segs: &[Segment],
-    adj: &HashMap<EdgeKey, EdgeSlots>,
-    visited: &mut [bool],
-    start_seg: usize,
-    start_edge: EdgeKey,
+fn emit_closed(
+    pts: &[[f64; 2]],
     budget: &mut Budget,
-) -> Result<Vec<[f64; 2]>, Error> {
-    visited[start_seg] = true;
-    let s0 = &segs[start_seg];
-    let (first_pt, mut cur_pt, mut cur_edge) = if s0.e0 == start_edge {
-        (s0.p0, s0.p1, s0.e1)
-    } else {
-        (s0.p1, s0.p0, s0.e0)
-    };
-    let mut pts = vec![first_pt, cur_pt];
-    budget.charge_vertices(2)?;
-
-    while let Some(&slots) = adj.get(&cur_edge) {
-        let Some(ns) = slots.next_unvisited(visited) else {
-            if cur_edge == start_edge && pts.len() >= 3 {
-                pts.push(pts[0]);
-                budget.charge_vertices(1)?;
-            }
-            break;
-        };
-        visited[ns] = true;
-        let seg = &segs[ns];
-        let (next_pt, next_edge) = if seg.e0 == cur_edge {
-            (seg.p1, seg.e1)
-        } else {
-            (seg.p0, seg.e0)
-        };
-        cur_pt = next_pt;
-        cur_edge = next_edge;
-        if cur_edge == start_edge && pts.len() >= 2 {
-            pts.push(pts[0]);
-            budget.charge_vertices(1)?;
-            break;
+    chains: &mut Vec<Vec<[f64; 2]>>,
+) -> Result<(), Error> {
+    let mut ring: Vec<[f64; 2]> = Vec::with_capacity(pts.len() + 1);
+    for &p in pts {
+        if ring.last() != Some(&p) {
+            ring.push(p);
         }
-        pts.push(cur_pt);
-        budget.charge_vertices(1)?;
     }
-    Ok(clean_chain(pts))
+    if ring.len() >= 2 && ring.first() == ring.last() {
+        ring.pop();
+    }
+    if ring.len() < 3 {
+        return Ok(());
+    }
+    ring.push(ring[0]);
+    budget.charge_vertices(1)?;
+    chains.push(ring);
+    Ok(())
 }
 
-/// Collapse consecutive duplicate vertices and 180-degree backtracking spikes
-/// (`A -> B -> A`, including across the closing seam of closed loops) that arise
-/// when a contour level equals adjacent grid nodes along a zero-width ridge.
-fn clean_chain(pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+fn emit_open(pts: Vec<[f64; 2]>, chains: &mut Vec<Vec<[f64; 2]>>) {
+    let mut line: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
     for p in pts {
-        if clean.last() == Some(&p) {
-            continue;
+        if line.last() != Some(&p) {
+            line.push(p);
         }
-        if clean.len() >= 2 && clean[clean.len() - 2] == p {
-            clean.pop();
-            continue;
-        }
-        clean.push(p);
     }
+    if line.len() >= 2 {
+        chains.push(line);
+    }
+}
 
-    if clean.len() >= 2 && clean.first() == clean.last() {
-        clean.pop();
-        let mut start = 0usize;
-        let mut end = clean.len();
-        while end - start >= 2 {
-            if clean[start] == clean[end - 1] {
-                end -= 1;
-            } else if end - start >= 3 && clean[start + 1] == clean[end - 1] {
-                start += 1;
-            } else if end - start >= 3 && clean[start] == clean[end - 2] {
-                end -= 1;
+/// Walk a directed contour chain starting at `start_idx`, splitting off any revisited
+/// multi-outgoing pinch junction as its own closed loop.
+///
+/// Returns `true` if the main walk terminated as an open polyline (`cur_v != start_v`),
+/// or `false` if it closed back onto `start_v`.
+fn walk_chain(
+    scratch: &mut ContourScratch,
+    start_idx: usize,
+    budget: &mut Budget,
+    chains: &mut Vec<Vec<[f64; 2]>>,
+) -> Result<bool, Error> {
+    let segs = &scratch.segs;
+    let out_adj = &scratch.out_adj;
+    let visited = &mut scratch.visited;
+    let junctions = &mut scratch.junctions;
+
+    visited[start_idx] = true;
+    let first = &segs[start_idx];
+    let start_v = first.u;
+    let mut verts = vec![first.u, first.v];
+    let mut pts = vec![first.pu, first.pv];
+    let mut g_pts = vec![first.gu, first.gv];
+    let mut cur_v = first.v;
+    let mut prev_g = first.gu;
+    let mut cur_g = first.gv;
+
+    budget.charge_vertices(2)?;
+    junctions.clear();
+
+    while cur_v != start_v {
+        let Some(&slots) = out_adj.get(&cur_v) else {
+            break;
+        };
+        let cands = slots.as_slice();
+        if cands.len() > 1 {
+            let pos = verts.len() - 1;
+            if let Some(&first_pos) = junctions.get(&cur_v) {
+                emit_closed(&pts[first_pos..pos], budget, chains)?;
+                for v in &verts[first_pos + 1..pos] {
+                    junctions.remove(v);
+                }
+                verts.truncate(first_pos + 1);
+                pts.truncate(first_pos + 1);
+                g_pts.truncate(first_pos + 1);
+                prev_g = g_pts[first_pos - 1];
             } else {
-                break;
+                junctions.insert(cur_v, pos);
             }
         }
-        if end - start < 3 {
-            return Vec::new();
+        let Some(next_idx) =
+            super::take_rightmost_unvisited(prev_g, cur_g, cands, visited, |i| segs[i].gv)
+        else {
+            break;
+        };
+        let ns = &segs[next_idx];
+        cur_v = ns.v;
+        prev_g = cur_g;
+        cur_g = ns.gv;
+        if cur_v != start_v {
+            verts.push(cur_v);
+            pts.push(ns.pv);
+            g_pts.push(ns.gv);
+            budget.charge_vertices(1)?;
         }
-        let mut ring = Vec::with_capacity(end - start + 1);
-        ring.extend_from_slice(&clean[start..end]);
-        ring.push(clean[start]);
-        return ring;
     }
 
-    if clean.len() < 2 { Vec::new() } else { clean }
+    if cur_v == start_v {
+        emit_closed(&pts, budget, chains)?;
+        Ok(false)
+    } else {
+        emit_open(pts, chains);
+        Ok(true)
+    }
 }
 
 fn chain_segments(
-    segs: &[Segment],
-    adj: &HashMap<EdgeKey, EdgeSlots>,
-    visited: &mut Vec<bool>,
-    open_starts: &mut Vec<(EdgeKey, usize)>,
+    scratch: &mut ContourScratch,
     budget: &mut Budget,
 ) -> Result<Vec<Vec<[f64; 2]>>, Error> {
-    visited.clear();
-    visited.resize(segs.len(), false);
+    scratch.visited.clear();
+    scratch.visited.extend_from_slice(&scratch.canceled);
     let mut chains = Vec::new();
 
-    // Pass 1: open polylines anchored at degree-1 boundary / nodata endpoints (sorted deterministically).
-    open_starts.clear();
-    open_starts.extend(
-        adj.iter()
-            .filter_map(|(&ek, &slots)| slots.single().map(|seg_i| (ek, seg_i))),
-    );
-    open_starts.sort_unstable_by_key(|&(ek, seg_i)| {
-        let ax = match ek.axis {
-            EdgeAxis::H => 0u8,
-            EdgeAxis::V => 1u8,
-        };
-        (ax, ek.row, ek.col, seg_i)
-    });
-    for &(ek, seg_i) in open_starts.iter() {
-        if !visited[seg_i] {
-            chains.push(walk_chain(segs, adj, visited, seg_i, ek, budget)?);
+    // Pass 1: open polylines anchored at vertices with excess outgoing half-edges
+    // (`out_deg > in_deg`), sorted deterministically by topological vertex.
+    scratch.open_starts.clear();
+    for (&v, &slots) in &scratch.out_adj {
+        let out_deg = slots.len();
+        let in_deg = scratch.in_deg.get(&v).copied().unwrap_or(0);
+        if out_deg > in_deg {
+            scratch.open_starts.push((v, out_deg - in_deg));
+        }
+    }
+    scratch.open_starts.sort_unstable_by_key(|&(v, _)| v);
+
+    let open_count = scratch.open_starts.len();
+    for i in 0..open_count {
+        let (v, mut remaining_open) = scratch.open_starts[i];
+        let slots = scratch.out_adj[&v];
+        let len = slots.len();
+        let mut starts = slots.0;
+        if len == 2 && scratch.segs[starts[0]].v > scratch.segs[starts[1]].v {
+            starts.swap(0, 1);
+        }
+        for &seg_i in &starts[..len] {
+            if remaining_open == 0 {
+                break;
+            }
+            if !scratch.visited[seg_i] && walk_chain(scratch, seg_i, budget, &mut chains)? {
+                remaining_open -= 1;
+            }
         }
     }
 
     // Pass 2: remaining interior closed rings.
-    for (seg_i, seg) in segs.iter().enumerate() {
-        if !visited[seg_i] {
-            chains.push(walk_chain(segs, adj, visited, seg_i, seg.e0, budget)?);
+    for seg_i in 0..scratch.segs.len() {
+        if !scratch.visited[seg_i] {
+            walk_chain(scratch, seg_i, budget, &mut chains)?;
         }
     }
 
-    chains.retain(|line| line.len() >= 2);
     Ok(chains)
 }
 
