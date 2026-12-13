@@ -244,7 +244,6 @@ fn issue_36_grid_must_reject_unresolvable_step_producing_coincident_boundaries()
 }
 
 #[test]
-#[ignore = "tracks #44: grid-space area_noise bound scales as n * L^2 and discards valid long thin isobands"]
 fn issue_44_isobands_must_not_discard_valid_long_thin_band() {
     let w = 32769;
     let mut values = vec![0.0; w];

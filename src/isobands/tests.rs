@@ -1,4 +1,5 @@
 use super::*;
+use crate::geom::shoelace_2x_f64;
 use crate::{NodeGrid, Resource};
 
 #[test]
@@ -361,4 +362,52 @@ fn extreme_scale_bboxes_preserve_isobands() {
             "inner peak band should have no holes for bbox={bbox:?}"
         );
     }
+}
+
+#[test]
+fn long_thin_axis_aligned_and_diagonal_bands_are_preserved_while_zero_area_rings_are_rejected() {
+    // Axis-aligned long thin band (32768 x 2^-20, exact area 0.03125).
+    let w = 32769;
+    let mut values = vec![0.0; w];
+    values.extend(vec![1.0; w]);
+    let grid = NodeGrid::vertices([0.0, 0.0, 32768.0, 1.0], w, 2, values).unwrap();
+    let bands = grid
+        .isobands_with_limits(&[0.5, 0.5 + 2f64.powi(-20)], Limits::UNLIMITED)
+        .unwrap();
+    assert_eq!(bands.len(), 1);
+    assert_eq!(bands[0].polygons.len(), 1);
+    let area = 0.5 * shoelace_2x_f64(&bands[0].polygons[0].exterior);
+    assert!((area - 0.03125).abs() < 1e-12, "area {area} != 0.03125");
+
+    // Diagonal long thin band where `max_dx * max_dy ~ L^2` triggers the exact expansion path.
+    let n = 513usize;
+    let mut diag = Vec::with_capacity(n * n);
+    for r in 0..n {
+        for c in 0..n {
+            diag.push((r as f64) - (c as f64));
+        }
+    }
+    let diag_grid = NodeGrid::vertices([0.0, 0.0, 512.0, 512.0], n, n, diag).unwrap();
+    let eps = 2f64.powi(-40);
+    let diag_bands = diag_grid
+        .isobands_with_limits(&[0.5, 0.5 + eps], Limits::UNLIMITED)
+        .unwrap();
+    assert_eq!(diag_bands.len(), 1);
+    assert_eq!(diag_bands[0].polygons.len(), 1);
+    assert_eq!(
+        crate::geom::shoelace_sign_f64(&diag_bands[0].polygons[0].exterior),
+        1
+    );
+
+    // Exact out-and-back zero-area diagonal ring must still cancel identically to 0.
+    let mut out_and_back = Vec::with_capacity(200);
+    for i in 0..100 {
+        let x = i as f64 + 0.3;
+        out_and_back.push([x, x + 0.7]);
+    }
+    for i in (1..99).rev() {
+        let x = i as f64 + 0.3;
+        out_and_back.push([x, x + 0.7]);
+    }
+    assert_eq!(shoelace_2x_exact_f64(&out_and_back), (0.0, 0));
 }

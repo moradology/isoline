@@ -7,7 +7,6 @@ use std::collections::HashMap;
 
 use crate::contours::{CellEdge, EdgeAxis, EdgeKey, interp_edge, level_segments};
 use crate::error::check_finite;
-use crate::geom::shoelace_2x_f64;
 use crate::grid::{Raster, Scalar};
 use crate::limits::Budget;
 use crate::{Error, Isoband, Limits, Polygon};
@@ -396,7 +395,7 @@ pub(crate) struct TracedRing {
     pub(crate) world: Vec<[f64; 2]>,
     pub(crate) grid: Vec<[f64; 2]>,
     pub(crate) area2: f64,
-    /// Rounding-error bound of `area2` (see [`area_noise`]).
+    /// Rounding-error bound of `area2` (see [`shoelace_2x_with_bound`]).
     pub(crate) noise: f64,
     /// `false` if the ring is real in grid space but collapses at world-coordinate precision:
     /// it still takes part in nesting (a hidden exterior swallows its holes) but is not output.
@@ -428,34 +427,41 @@ fn trace_closed_rings(
         if world_slice.len() < 3 {
             return Ok(());
         }
-        let g_area2 = shoelace_2x_f64(grid_slice);
-        let g_noise = area_noise(grid_slice, grid_magnitude(grid_slice));
-        if g_area2.abs() > g_noise {
-            // North-up affine (`step_x > 0`, `step_y < 0`) flips orientation.
-            // Use power-of-two axis-normalized shoelace so extreme-scale bboxes (<= 1e-160 or
-            // >= 1e160) neither underflow to 0 nor overflow to +-inf. The world vertices are taken
-            // as the represented points, so only the arithmetic error of the shoelace sum itself
-            // applies (not the absolute coordinate magnitude, which would erase a small ring far
-            // from the origin).
-            let (w_area2, w_noise) = crate::geom::shoelace_2x_scaled_f64(world_slice);
-            let opposite_sign =
-                (w_area2 < 0.0 && g_area2 > 0.0) || (w_area2 > 0.0 && g_area2 < 0.0);
-            let visible = opposite_sign && w_area2.abs() > w_noise;
-            let mut world = Vec::with_capacity(world_slice.len() + 1);
-            world.extend_from_slice(world_slice);
-            world.push(world_slice[0]);
-            let mut grid = Vec::with_capacity(grid_slice.len() + 1);
-            grid.extend_from_slice(grid_slice);
-            grid.push(grid_slice[0]);
-            budget.charge_vertices(1)?;
-            rings.push(TracedRing {
-                world,
-                grid,
-                area2: g_area2,
-                noise: g_noise,
-                visible,
-            });
+        let (mut g_area2, mut g_noise) = shoelace_2x_with_bound(grid_slice);
+        if !(g_area2.is_finite() && g_noise.is_finite() && g_area2.abs() > g_noise) {
+            let (exact_area2, exact_sign) = shoelace_2x_exact_f64(grid_slice);
+            if exact_sign == 0 {
+                return Ok(());
+            }
+            g_area2 = exact_area2;
+            g_noise = 4.0 * f64::EPSILON * g_area2.abs();
         }
+        // North-up affine (`step_x > 0`, `step_y < 0`) flips orientation.
+        // Use power-of-two axis-normalized shoelace so extreme-scale bboxes (<= 1e-160 or
+        // >= 1e160) neither underflow to 0 nor overflow to +-inf; fall back to exact
+        // expansion shoelace when the fast bound is uncertain (e.g. diagonal long thin bands).
+        let (w_area2, w_noise) = crate::geom::shoelace_2x_scaled_f64(world_slice);
+        let w_sign = if w_area2.is_finite() && w_noise.is_finite() && w_area2.abs() > w_noise {
+            if w_area2 > 0.0 { 1 } else { -1 }
+        } else {
+            shoelace_2x_exact_f64(world_slice).1
+        };
+        let g_sign = if g_area2 > 0.0 { 1 } else { -1 };
+        let visible = w_sign != 0 && w_sign == -g_sign;
+        let mut world = Vec::with_capacity(world_slice.len() + 1);
+        world.extend_from_slice(world_slice);
+        world.push(world_slice[0]);
+        let mut grid = Vec::with_capacity(grid_slice.len() + 1);
+        grid.extend_from_slice(grid_slice);
+        grid.push(grid_slice[0]);
+        budget.charge_vertices(1)?;
+        rings.push(TracedRing {
+            world,
+            grid,
+            area2: g_area2,
+            noise: g_noise,
+            visible,
+        });
         Ok(())
     }
 
@@ -524,25 +530,222 @@ fn trace_closed_rings(
     Ok(rings)
 }
 
-/// Error bound of [`shoelace_2x_f64`] on `ring` when every coordinate carries a rounding
-/// error of up to `eps * magnitude`: `4 * n * eps * L * (magnitude + L)`, where `L` is the
-/// largest offset from `ring[0]` (the shoelace sum is taken relative to `ring[0]`).
-///
-/// When a band is narrower than the coordinate resolution its two boundaries round onto the
-/// same points and tracing yields zero-width, out-and-back rings. Their exact area is zero, so
-/// any computed area within this bound is noise and its sign (exterior vs hole) meaningless.
-pub(crate) fn area_noise(ring: &[[f64; 2]], magnitude: f64) -> f64 {
+/// Origin-shifted shoelace `2 * area` together with a locally conditioned arithmetic
+/// rounding-error bound `4 * n * EPS * max_dx * max_dy`.
+fn shoelace_2x_with_bound(ring: &[[f64; 2]]) -> (f64, f64) {
+    let n = ring.len();
+    if n < 3 {
+        return (0.0, 0.0);
+    }
     let [x0, y0] = ring[0];
-    let l = ring.iter().fold(0.0_f64, |m, &[x, y]| {
-        m.max((x - x0).abs()).max((y - y0).abs())
-    });
-    4.0 * ring.len() as f64 * f64::EPSILON * l * (magnitude + l)
+    let mut prev_dx = ring[1][0] - x0;
+    let mut prev_dy = ring[1][1] - y0;
+    let mut max_dx = prev_dx.abs();
+    let mut max_dy = prev_dy.abs();
+    let mut sum = 0.0_f64;
+    for &[x, y] in &ring[2..] {
+        let cur_dx = x - x0;
+        let cur_dy = y - y0;
+        max_dx = max_dx.max(cur_dx.abs());
+        max_dy = max_dy.max(cur_dy.abs());
+        sum += prev_dx * cur_dy - cur_dx * prev_dy;
+        prev_dx = cur_dx;
+        prev_dy = cur_dy;
+    }
+    let err = 4.0 * n as f64 * f64::EPSILON * max_dx * max_dy;
+    (sum, err)
 }
 
-/// Largest absolute coordinate of `ring` (the scale of its rounding error).
-fn grid_magnitude(ring: &[[f64; 2]]) -> f64 {
-    ring.iter()
-        .fold(0.0_f64, |m, &[x, y]| m.max(x.abs()).max(y.abs()))
+/// Error-free sum `a + b = s + e` (Knuth's TwoSum).
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bv = s - a;
+    let e = (a - (s - bv)) + (b - bv);
+    (s, e)
+}
+
+/// Error-free difference `a - b = s + e` (Knuth's TwoDiff).
+#[inline]
+fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b;
+    let bv = a - s;
+    let e = (a - (s + bv)) + (bv - b);
+    (s, e)
+}
+
+/// Error-free product `a * b = p + e` using IEEE 754 FMA.
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let e = a.mul_add(b, -p);
+    (p, e)
+}
+
+/// Add scalar `q` into a non-overlapping Shewchuk floating-point expansion `exp`
+/// (increasing magnitude, zero-eliminated).
+fn grow_expansion(exp: &mut Vec<f64>, mut q: f64) {
+    if q == 0.0 {
+        return;
+    }
+    let mut write = 0;
+    for read in 0..exp.len() {
+        let (new_q, h) = two_sum(q, exp[read]);
+        q = new_q;
+        if h != 0.0 {
+            exp[write] = h;
+            write += 1;
+        }
+    }
+    exp.truncate(write);
+    if q != 0.0 {
+        exp.push(q);
+    }
+}
+
+#[inline]
+fn pow2_f64(exp: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+#[inline]
+fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
+    while exp > 1023 {
+        val *= pow2_f64(1023);
+        exp -= 1023;
+    }
+    while exp < -1022 {
+        val *= pow2_f64(-1022);
+        exp += 1022;
+    }
+    val * pow2_f64(exp)
+}
+
+/// Exact power-of-two normalization for origin-shifted differences along one axis.
+#[derive(Clone, Copy)]
+struct AxisExactScale {
+    halve: bool,
+    subnormal_lift: bool,
+    scale: f64,
+    total_shift: i32,
+}
+
+impl AxisExactScale {
+    fn from_max_delta(max_delta: f64) -> Self {
+        if !max_delta.is_finite() {
+            Self {
+                halve: true,
+                subnormal_lift: false,
+                scale: pow2_f64(-1022),
+                total_shift: -1023,
+            }
+        } else if max_delta < f64::MIN_POSITIVE {
+            let lifted = max_delta * pow2_f64(512);
+            let exp = ((lifted.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            let shift = (-exp).clamp(-1022, 1022);
+            Self {
+                halve: false,
+                subnormal_lift: true,
+                scale: pow2_f64(shift),
+                total_shift: 512 + shift,
+            }
+        } else {
+            let exp = ((max_delta.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            let shift = (-exp).clamp(-1022, 1022);
+            Self {
+                halve: false,
+                subnormal_lift: false,
+                scale: pow2_f64(shift),
+                total_shift: shift,
+            }
+        }
+    }
+
+    #[inline]
+    fn diff(self, a: f64, a0: f64) -> (f64, f64) {
+        let (hi, lo) = if self.halve {
+            two_diff(0.5 * a, 0.5 * a0)
+        } else {
+            two_diff(a, a0)
+        };
+        if self.subnormal_lift {
+            let lift = pow2_f64(512);
+            (hi * lift * self.scale, lo * lift * self.scale)
+        } else {
+            (hi * self.scale, lo * self.scale)
+        }
+    }
+}
+
+/// Exact signed `2 * area` and exact winding sign (`-1`, `0`, `+1`) via origin-shifted,
+/// power-of-two normalized Shewchuk expansion arithmetic.
+///
+/// Zero-width out-and-back rings cancel identically to `(0.0, 0)`, while arbitrarily long,
+/// thin, or diagonal non-degenerate rings preserve their exact area and sign without
+/// `O(n * L^2)` cancellation noise.
+fn shoelace_2x_exact_f64(ring: &[[f64; 2]]) -> (f64, i8) {
+    if ring.len() < 3 {
+        return (0.0, 0);
+    }
+    let [x0, y0] = ring[0];
+    if !(x0.is_finite() && y0.is_finite()) {
+        return (0.0, 0);
+    }
+    let mut max_dx = 0.0_f64;
+    let mut max_dy = 0.0_f64;
+    for &[x, y] in &ring[1..] {
+        if !(x.is_finite() && y.is_finite()) {
+            return (0.0, 0);
+        }
+        max_dx = max_dx.max((x - x0).abs());
+        max_dy = max_dy.max((y - y0).abs());
+    }
+    if max_dx == 0.0 || max_dy == 0.0 {
+        return (0.0, 0);
+    }
+
+    let sx = AxisExactScale::from_max_delta(max_dx);
+    let sy = AxisExactScale::from_max_delta(max_dy);
+
+    let mut exp: Vec<f64> = Vec::with_capacity(8);
+    let (mut ax_hi, mut ax_lo) = sx.diff(ring[1][0], x0);
+    let (mut ay_hi, mut ay_lo) = sy.diff(ring[1][1], y0);
+    for &[bx, by] in &ring[2..] {
+        let (bx_hi, bx_lo) = sx.diff(bx, x0);
+        let (by_hi, by_lo) = sy.diff(by, y0);
+        for (u, v) in [
+            (ax_hi, by_hi),
+            (ax_hi, by_lo),
+            (ax_lo, by_hi),
+            (ax_lo, by_lo),
+            (-bx_hi, ay_hi),
+            (-bx_hi, ay_lo),
+            (-bx_lo, ay_hi),
+            (-bx_lo, ay_lo),
+        ] {
+            if u != 0.0 && v != 0.0 {
+                let (p, e) = two_prod(u, v);
+                grow_expansion(&mut exp, p);
+                grow_expansion(&mut exp, e);
+            }
+        }
+        ax_hi = bx_hi;
+        ax_lo = bx_lo;
+        ay_hi = by_hi;
+        ay_lo = by_lo;
+    }
+
+    let Some(&top) = exp.last() else {
+        return (0.0, 0);
+    };
+    let sign = if top > 0.0 { 1 } else { -1 };
+    let scaled_sum: f64 = exp.iter().copied().sum();
+    let mut unscaled = scale_by_pow2(scaled_sum, -(sx.total_shift + sy.total_shift));
+    if unscaled == 0.0 {
+        unscaled = f64::from(sign) * f64::from_bits(1);
+    }
+    (unscaled, sign)
 }
 
 /// A point strictly inside closed `ring`, as far from its boundary as a single scanline
