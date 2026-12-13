@@ -52,30 +52,33 @@ fn axis_pow2_scale(max_delta: f64) -> (bool, f64) {
     (false, f64::from_bits(((shift + 1023) as u64) << 52))
 }
 
-/// Scale-safe winding sign of a floating-point ring: `+1` for CCW (positive signed area in Y-up),
-/// `-1` for CW, and `0` for degenerate, zero-area, or non-finite rings.
+/// Signed `2 * area` in power-of-two axis-normalized coordinates together with a practical
+/// rounding-noise threshold (`4 * n * EPS * scaled_max_dx * scaled_max_dy`) in the same scaled
+/// units.
 ///
-/// Normalizes each axis by an exact power of two before multiplying so tiny (e.g. `1e-200`) and
-/// huge (e.g. `1e200`, `[-1e308, 1e308]`) rings neither underflow to zero nor overflow to infinity.
-pub fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
+/// Normalizes each axis independently by an exact power of two before multiplying so tiny
+/// (e.g. `1e-200`), huge (e.g. `1e200`, `[-1e308, 1e308]`), and extreme-aspect rings neither
+/// underflow to zero nor overflow to infinity. Returns `(0.0, 0.0)` for rings with fewer than 3
+/// vertices, zero span along either axis, or non-finite coordinates.
+pub(crate) fn shoelace_2x_scaled_f64(ring: &[[f64; 2]]) -> (f64, f64) {
     if ring.len() < 3 {
-        return 0;
+        return (0.0, 0.0);
     }
     let [x0, y0] = ring[0];
     if !(x0.is_finite() && y0.is_finite()) {
-        return 0;
+        return (0.0, 0.0);
     }
     let mut max_dx = 0.0_f64;
     let mut max_dy = 0.0_f64;
     for &[x, y] in &ring[1..] {
         if !(x.is_finite() && y.is_finite()) {
-            return 0;
+            return (0.0, 0.0);
         }
         max_dx = max_dx.max((x - x0).abs());
         max_dy = max_dy.max((y - y0).abs());
     }
     if max_dx == 0.0 || max_dy == 0.0 {
-        return 0;
+        return (0.0, 0.0);
     }
 
     let (hx, sx) = axis_pow2_scale(max_dx);
@@ -85,6 +88,21 @@ pub fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
     let dx = |x: f64| ((if hx { 0.5 * x } else { x }) - ox) * sx;
     let dy = |y: f64| ((if hy { 0.5 * y } else { y }) - oy) * sy;
 
+    let scaled_max_dx = if hx {
+        ring[1..]
+            .iter()
+            .fold(0.0_f64, |m, &[x, _]| m.max(dx(x).abs()))
+    } else {
+        max_dx * sx
+    };
+    let scaled_max_dy = if hy {
+        ring[1..]
+            .iter()
+            .fold(0.0_f64, |m, &[_, y]| m.max(dy(y).abs()))
+    } else {
+        max_dy * sy
+    };
+
     let sum: f64 = ring[1..]
         .windows(2)
         .map(|edge| {
@@ -93,6 +111,17 @@ pub fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
             dx(a) * dy(d) - dx(c) * dy(b)
         })
         .sum();
+    let noise = 4.0 * ring.len() as f64 * f64::EPSILON * scaled_max_dx * scaled_max_dy;
+    (sum, noise)
+}
+
+/// Scale-safe winding sign of a floating-point ring: `+1` for CCW (positive signed area in Y-up),
+/// `-1` for CW, and `0` for degenerate, zero-area, or non-finite rings.
+///
+/// Normalizes each axis by an exact power of two before multiplying so tiny (e.g. `1e-200`) and
+/// huge (e.g. `1e200`, `[-1e308, 1e308]`) rings neither underflow to zero nor overflow to infinity.
+pub fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
+    let (sum, _) = shoelace_2x_scaled_f64(ring);
     if sum > 0.0 {
         1
     } else if sum < 0.0 {
