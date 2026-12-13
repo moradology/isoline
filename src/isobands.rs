@@ -432,11 +432,15 @@ fn trace_closed_rings(
         let g_noise = area_noise(grid_slice, grid_magnitude(grid_slice));
         if g_area2.abs() > g_noise {
             // North-up affine (`step_x > 0`, `step_y < 0`) flips orientation.
-            let w_area2 = shoelace_2x_f64(world_slice);
-            // The world vertices are taken as the represented points, so only the
-            // arithmetic error of the shoelace sum itself applies (not the absolute
-            // coordinate magnitude, which would erase a small ring far from the origin).
-            let visible = w_area2 * g_area2 < 0.0 && w_area2.abs() > area_noise(world_slice, 0.0);
+            // Use power-of-two axis-normalized shoelace so extreme-scale bboxes (<= 1e-160 or
+            // >= 1e160) neither underflow to 0 nor overflow to +-inf. The world vertices are taken
+            // as the represented points, so only the arithmetic error of the shoelace sum itself
+            // applies (not the absolute coordinate magnitude, which would erase a small ring far
+            // from the origin).
+            let (w_area2, w_noise) = crate::geom::shoelace_2x_scaled_f64(world_slice);
+            let opposite_sign =
+                (w_area2 < 0.0 && g_area2 > 0.0) || (w_area2 > 0.0 && g_area2 < 0.0);
+            let visible = opposite_sign && w_area2.abs() > w_noise;
             let mut world = Vec::with_capacity(world_slice.len() + 1);
             world.extend_from_slice(world_slice);
             world.push(world_slice[0]);
