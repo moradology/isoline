@@ -536,10 +536,8 @@ fn mvt_quantization_hole_stays_inside_exterior_49() {
     let hole = vec![[4.0, 2.3], [3.0, 6.0], [6.0, 6.0], [4.0, 2.3]];
     let geom = encode_polys(&[vec![exterior, hole]], 4096, 64);
     let rings = decode_mvt_polygon_rings(&geom);
-    let exteriors: Vec<&Vec<[i32; 2]>> =
-        rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
-    let holes: Vec<&Vec<[i32; 2]>> =
-        rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();
+    let exteriors: Vec<&Vec<[i32; 2]>> = rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
+    let holes: Vec<&Vec<[i32; 2]>> = rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();
     assert_eq!(exteriors.len(), 1);
     for h in &holes {
         for &[hx, hy] in *h {
