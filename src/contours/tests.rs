@@ -312,3 +312,111 @@ fn saddle_accounts_for_rounding_when_subtracting_level() {
         0.
     ));
 }
+
+#[test]
+fn interp_edge_avoids_cancellation_near_far_endpoint_and_handles_overflow() {
+    // Issue #37 reproduction: exact level-1 crossing on [-1e20, 0] with v0=1e20, v1=0 is x = -1.0.
+    let grid =
+        NodeGrid::vertices([-1e20, 0.0, 0.0, 1.0], 2, 2, vec![1e20, 0.0, 1e20, 0.0]).unwrap();
+    let contours = grid.contours(&[1.0]).unwrap();
+    assert_eq!(contours.len(), 1);
+    assert_eq!(contours[0].lines.len(), 1);
+    for pt in &contours[0].lines[0] {
+        assert_eq!(
+            pt[0], -1.0,
+            "expected exact crossing at x = -1.0, got {pt:?}"
+        );
+    }
+
+    // Isoband boundary vertices share the exact same crossing at x = -1.0 (use square aspect
+    // so the world-space ring area is well above coordinate-magnitude shoelace noise).
+    let band_grid =
+        NodeGrid::vertices([-1e20, 0.0, 0.0, 1e20], 2, 2, vec![1e20, 0.0, 1e20, 0.0]).unwrap();
+    let bands = band_grid.isobands(&[1.0, 1e21]).unwrap();
+    assert_eq!(bands[0].polygons.len(), 1);
+    assert!(
+        bands[0].polygons[0].exterior.iter().any(|p| p[0] == -1.0),
+        "expected isoband vertex at x = -1.0, got {:?}",
+        bands[0].polygons[0].exterior
+    );
+
+    // Symmetry: swapping endpoints gives the exact same crossing when z is strictly closer to one side.
+    let a = super::interp_edge([-1e20, 0.0], 1e20, [0.0, 1.0], 0.0, 1.0);
+    let b = super::interp_edge([0.0, 1.0], 0.0, [-1e20, 0.0], 1e20, 1.0);
+    assert_eq!(a, b);
+    assert_eq!(a[0], -1.0);
+
+    // Overflowing value span (v1 - v0 == inf) stays finite and accurate near either endpoint.
+    let mid = super::interp_edge([0.0, 0.0], -f64::MAX, [10.0, 20.0], f64::MAX, 0.0);
+    assert_eq!(mid, [5.0, 10.0]);
+    let near_hi = super::interp_edge([0.0, 0.0], -f64::MAX, [1.0, 0.0], f64::MAX, f64::MAX * 0.75);
+    assert!((near_hi[0] - 0.875).abs() < 1e-12, "got {near_hi:?}");
+
+    // Overflowing coordinate span (p1 - p0 == inf) stays finite via convex combination.
+    let wide = super::interp_edge([-f64::MAX, 0.0], 0.0, [f64::MAX, 0.0], 1.0, 0.25);
+    assert!(wide[0].is_finite() && (wide[0] + 0.5 * f64::MAX).abs() < 1e295);
+
+    // Monotonicity across the midpoint for both opposite-sign and same-sign coordinates.
+    let e = f64::EPSILON;
+    let m0 = super::interp_edge([-1.0, 0.0], -1.0, [1.0 + 3.0 * e, 0.0], 1.0 + e, 0.0);
+    let m1 = super::interp_edge([-1.0, 0.0], -1.0, [1.0 + 3.0 * e, 0.0], 1.0 + e, e);
+    assert!(
+        m0[0] <= m1[0],
+        "non-monotonic across midpoint: {m0:?} > {m1:?}"
+    );
+    // Endpoint-swap symmetry holds even at the midpoint.
+    let m0_rev = super::interp_edge([1.0 + 3.0 * e, 0.0], 1.0 + e, [-1.0, 0.0], -1.0, 0.0);
+    assert_eq!(m0, m0_rev);
+
+    let s0 = super::interp_edge([5.0, 0.0], 0.0, [6.0, 0.0], 1.0, 0.500_000_000_000_000_6);
+    let s1 = super::interp_edge([5.0, 0.0], 0.0, [6.0, 0.0], 1.0, 0.500_000_000_000_000_7);
+    assert!(s0[0] <= s1[0], "same-sign non-monotonic: {s0:?} > {s1:?}");
+
+    let sm0 = super::interp_edge([0.001, 0.0], -1.0, [4.0, 0.0], 1.0 + e, 0.0);
+    let sm1 = super::interp_edge([0.001, 0.0], -1.0, [4.0, 0.0], 1.0 + e, e);
+    assert!(
+        sm0[0] <= sm1[0],
+        "same-sign midpoint non-monotonic: {sm0:?} > {sm1:?}"
+    );
+    let sm0_rev = super::interp_edge([4.0, 0.0], 1.0 + e, [0.001, 0.0], -1.0, 0.0);
+    assert_eq!(sm0, sm0_rev);
+
+    // Same-sign cancellation resistance near the smaller-magnitude endpoint.
+    let same_sign_far = super::interp_edge([1e20, 0.0], 1e20, [1.0, 0.0], 0.0, 1.0);
+    assert_eq!(same_sign_far[0], 2.0);
+
+    // Avoid both complete and partial (subnormal) underflow when d / span is subnormal or zero.
+    let underflow = super::interp_edge([0.0, 0.0], 0.0, [1e300, 0.0], 1e300, 1e-100);
+    assert_eq!(underflow[0], 1e-100);
+    let subnormal_w = super::interp_edge([0.0, 0.0], 0.0, [1e300, 0.0], 1e300, 3e-24);
+    assert_eq!(subnormal_w[0], 3e-24);
+
+    // Subnormal weight combined with huge coordinate and span < 1 must not overflow `coord / span`.
+    let tiny = f64::from_bits(1);
+    let sub_overflow = super::interp_edge([0.0, 0.0], 0.0, [f64::MAX, 0.0], 0.5, tiny);
+    assert!(
+        (sub_overflow[0] - (tiny * 2.0) * f64::MAX).abs() <= 1e-29,
+        "expected ~1.776e-15, got {sub_overflow:?}"
+    );
+    let sub_overflow_hi = super::interp_edge([0.0, 0.0], 0.0, [f64::MAX, 0.0], 0.5, 1e-300);
+    assert!(
+        sub_overflow[0] < sub_overflow_hi[0],
+        "expected monotonic growth: {sub_overflow:?} vs {sub_overflow_hi:?}"
+    );
+
+    // When both `d / span` and `coord / span` are subnormal, stay monotonic across the
+    // normal/subnormal weight boundary.
+    let small_b = 2.0_f64.powi(-51);
+    let sub_ratio_lo = super::interp_edge([0.0, 0.0], 0.0, [small_b, 0.0], f64::MAX, 3.0);
+    let sub_ratio_hi = super::interp_edge([0.0, 0.0], 0.0, [small_b, 0.0], f64::MAX, 4.0);
+    assert!(
+        sub_ratio_lo[0] <= sub_ratio_hi[0],
+        "subnormal-ratio non-monotonic: {sub_ratio_lo:?} > {sub_ratio_hi:?}"
+    );
+    assert_eq!(sub_ratio_lo[0], 2.0 * tiny);
+    assert_eq!(sub_ratio_hi[0], 2.0 * tiny);
+
+    // Subnormal value spans interpolate accurately.
+    let sub = super::interp_edge([0.0, 0.0], 0.0, [4.0, 8.0], 4.0 * tiny, tiny);
+    assert_eq!(sub, [1.0, 2.0]);
+}

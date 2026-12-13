@@ -24,6 +24,53 @@ pub(crate) struct EdgeKey {
 }
 
 #[inline(always)]
+fn weighted_term(d: f64, span: f64, coord: f64) -> f64 {
+    let w = d / span;
+    if w.is_normal() || d == 0.0 {
+        w * coord
+    } else {
+        // `d / span` underflowed (zero or subnormal); divide `coord` by `span` first when
+        // that ratio is normal to preserve full mantissa precision.
+        let ratio = coord / span;
+        if ratio.is_normal() {
+            d * ratio
+        } else if !ratio.is_finite() {
+            // `coord / span` overflowed (`span < 1`, `d < 2^-1022`, `span > 2^-52`).
+            // Exact power-of-two rescaling keeps both factors normal and finite.
+            const SCALE: f64 = 18_014_398_509_481_984.0; // 2^54
+            const INV_SCALE: f64 = 1.0 / SCALE; // 2^-54
+            (d * SCALE) * ((coord * INV_SCALE) / span)
+        } else {
+            // Both `d / span` and `coord / span` are subnormal or zero, so `d < 4` and
+            // `|coord| < 4`; multiplying first cannot overflow and avoids amplifying
+            // subnormal rounding error in `coord / span`.
+            (d * coord) / span
+        }
+    }
+}
+
+#[inline(always)]
+fn interp_coord(a: f64, b: f64, d0: f64, d1: f64, span: f64) -> f64 {
+    if a == b {
+        return a;
+    }
+    // Opposite signs (or either endpoint zero): convex combination `w1 * a + w0 * b` is
+    // strictly monotonic, symmetric, overflow-free, and cancellation-free near both endpoints.
+    // Same nonzero sign: `b - a` cannot overflow; anchoring at the smaller-magnitude endpoint
+    // (`|a| < |b|`) keeps both terms the same sign (zero cancellation), depends only on `(a, b)`
+    // (no midpoint branch discontinuity, strictly monotonic in `z`), and is endpoint-swap symmetric.
+    let res = if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+        weighted_term(d1, span, a) + weighted_term(d0, span, b)
+    } else if a.abs() < b.abs() {
+        a + weighted_term(d0, span, b - a)
+    } else {
+        b + weighted_term(d1, span, a - b)
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    res.clamp(lo, hi)
+}
+
+#[inline(always)]
 pub(crate) fn interp_edge(p0: [f64; 2], v0: f64, p1: [f64; 2], v1: f64, z: f64) -> [f64; 2] {
     if z == v0 {
         return p0;
@@ -32,12 +79,20 @@ pub(crate) fn interp_edge(p0: [f64; 2], v0: f64, p1: [f64; 2], v1: f64, z: f64) 
         return p1;
     }
     let denom = v1 - v0;
-    let t = if denom.is_finite() {
-        (z - v0) / denom
+    let (d0, d1, span) = if denom.is_finite() {
+        ((z - v0).abs(), (v1 - z).abs(), denom.abs())
     } else {
-        (0.5 * z - 0.5 * v0) / (0.5 * v1 - 0.5 * v0)
+        let h0 = 0.5 * v0;
+        let h1 = 0.5 * v1;
+        let hz = 0.5 * z;
+        ((hz - h0).abs(), (h1 - hz).abs(), (h1 - h0).abs())
     };
-    [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])]
+    // Monotonic, endpoint-swap-symmetric interpolation that avoids `1 - t` cancellation
+    // near either endpoint and handles overflowing value/coordinate spans.
+    [
+        interp_coord(p0[0], p1[0], d0, d1, span),
+        interp_coord(p0[1], p1[1], d0, d1, span),
+    ]
 }
 
 #[derive(Clone, Copy)]
