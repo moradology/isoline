@@ -309,3 +309,56 @@ fn threshold_tie_cancels_antiparallel_border_spike_and_splits_pinch_junctions() 
     let ext = &band12.polygons[0].exterior;
     assert_eq!(ext.len(), 4, "expected simple triangle, got {ext:?}");
 }
+
+#[test]
+fn extreme_scale_bboxes_preserve_isobands() {
+    for bbox in [
+        [0.0, 0.0, 1e-200, 1e-200],
+        [0.0, 0.0, 1e200, 1e200],
+        [-1e300, -1e300, 1e300, 1e300],
+        [0.0, 0.0, 1e-200, 1e200],
+    ] {
+        // 3x3 peak in the center: produces a hole in band [0, 1) and an exterior in [1, 2).
+        let vals = vec![
+            0.5, 0.5, 0.5, //
+            0.5, 1.5, 0.5, //
+            0.5, 0.5, 0.5,
+        ];
+        let grid = NodeGrid::vertices(bbox, 3, 3, vals).unwrap();
+        let bands = grid
+            .isobands_with_limits(&[0.0, 1.0, 2.0], Limits::UNLIMITED)
+            .unwrap();
+        assert_eq!(bands.len(), 2, "expected 2 bands for bbox={bbox:?}");
+        for band in &bands {
+            assert_eq!(
+                band.polygons.len(),
+                1,
+                "expected 1 polygon for band {:?} in bbox={bbox:?}",
+                (band.lower, band.upper)
+            );
+            for poly in &band.polygons {
+                assert_eq!(
+                    crate::geom::shoelace_sign_f64(&poly.exterior),
+                    1,
+                    "exterior must be CCW for bbox={bbox:?}"
+                );
+                for hole in &poly.holes {
+                    assert_eq!(
+                        crate::geom::shoelace_sign_f64(hole),
+                        -1,
+                        "hole must be CW for bbox={bbox:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            bands[0].polygons[0].holes.len(),
+            1,
+            "outer band should contain 1 hole for bbox={bbox:?}"
+        );
+        assert!(
+            bands[1].polygons[0].holes.is_empty(),
+            "inner peak band should have no holes for bbox={bbox:?}"
+        );
+    }
+}
