@@ -359,12 +359,63 @@ impl Layout {
         }
     }
 
+    fn point_count(self, n: usize) -> usize {
+        match self {
+            Self::PixelCenters | Self::Vertices => n,
+            Self::Cells => n + 1,
+        }
+    }
+
     fn inset(self) -> f64 {
         match self {
             Self::PixelCenters => 0.5,
             Self::Vertices | Self::Cells => 0.0,
         }
     }
+}
+
+/// Verify that reconstructed coordinates along one axis are strictly monotonic in `f64`
+/// (matching [`Raster::node_xy`] including any snapped far-edge endpoint).
+fn axis_is_strictly_monotonic(
+    lo: f64,
+    hi: f64,
+    origin: f64,
+    signed_step: f64,
+    far_idx: usize,
+    far_val: f64,
+    point_count: usize,
+) -> bool {
+    let step = signed_step.abs();
+    if !(step.is_finite() && step > 0.0) {
+        return false;
+    }
+    // Every reconstructed coordinate lies in `[lo, hi]`, so the local ULP is at most
+    // `max_abs - max_abs.next_down()`. Since `point_count - 1 <= u32::MAX < 2^32`,
+    // `(i as f64) * signed_step` has relative rounding error at most `2^-21` per step,
+    // so `step >= 2 * max_ulp` guarantees strictly distinct adjacent coordinates in O(1).
+    let max_abs = lo.abs().max(hi.abs());
+    let max_ulp = max_abs - max_abs.next_down();
+    if step >= 2.0 * max_ulp {
+        return true;
+    }
+    let coord = |i: usize| {
+        if i == far_idx {
+            far_val
+        } else {
+            origin + (i as f64) * signed_step
+        }
+    };
+    let increasing = signed_step > 0.0;
+    let mut prev = coord(0);
+    for i in 1..point_count {
+        let cur = coord(i);
+        let ok = if increasing { cur > prev } else { cur < prev };
+        if !ok {
+            return false;
+        }
+        prev = cur;
+    }
+    true
 }
 
 impl<'a, T: Scalar> Raster<'a, T> {
@@ -401,28 +452,44 @@ impl<'a, T: Scalar> Raster<'a, T> {
         }
         let dx = (maxx - minx) / (layout.intervals(width) as f64);
         let dy = (maxy - miny) / (layout.intervals(height) as f64);
-        let resolvable = |step: f64, lo: f64, hi: f64| {
-            step.is_finite() && step > 0.0 && step > lo.abs().max(hi.abs()) * (f64::EPSILON / 2.0)
+        let inset = layout.inset();
+        let origin_x = minx + inset * dx;
+        let origin_y = maxy - inset * dy;
+        let far_idx = match layout {
+            Layout::PixelCenters => [usize::MAX; 2],
+            _ => [layout.intervals(width), layout.intervals(height)],
         };
-        if !(resolvable(dx, minx, maxx) && resolvable(dy, miny, maxy)) {
+        if !(axis_is_strictly_monotonic(
+            minx,
+            maxx,
+            origin_x,
+            dx,
+            far_idx[0],
+            maxx,
+            layout.point_count(width),
+        ) && axis_is_strictly_monotonic(
+            miny,
+            maxy,
+            origin_y,
+            -dy,
+            far_idx[1],
+            miny,
+            layout.point_count(height),
+        )) {
             return Err(GridError::InvalidCellSize {
                 step_x: dx,
                 step_y: dy,
             });
         }
-        let inset = layout.inset();
         Ok(Raster {
             width,
             height,
             bbox,
-            origin_x: minx + inset * dx,
-            origin_y: maxy - inset * dy,
+            origin_x,
+            origin_y,
             step_x: dx,
             step_y: -dy,
-            far_idx: match layout {
-                Layout::PixelCenters => [usize::MAX; 2],
-                _ => [layout.intervals(width), layout.intervals(height)],
-            },
+            far_idx,
             values,
         })
     }

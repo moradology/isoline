@@ -232,3 +232,47 @@ fn outer_nodes_return_the_supplied_bbox_edges() {
     let c = CellGrid::new(bbox, 1, 1, vec![0.0]).unwrap();
     assert_eq!(c.raster.node_xy(1, 1), [1.0, -1e16]);
 }
+
+#[test]
+fn coincident_reconstructed_boundaries_are_rejected_across_all_layouts_and_axes() {
+    let e = f64::EPSILON;
+    // X-axis coincident boundaries (`step = 2*e/3` rounds cols 1 and 2 to `1.0 + e`).
+    assert!(matches!(
+        CellGrid::new([1.0, 0.0, 1.0 + 2.0 * e, 1.0], 3, 1, &[1.0, 2.0, 3.0]),
+        Err(GridError::InvalidCellSize { .. })
+    ));
+    assert!(matches!(
+        NodeGrid::vertices([1.0, 0.0, 1.0 + 2.0 * e, 1.0], 4, 2, vec![0.0; 8]),
+        Err(GridError::InvalidCellSize { .. })
+    ));
+    assert!(matches!(
+        NodeGrid::pixel_centers([1.0, 0.0, 1.0 + 2.0 * e, 1.0], 3, 2, vec![0.0; 6]),
+        Err(GridError::InvalidCellSize { .. })
+    ));
+
+    // Y-axis coincident boundaries (`step = 2*e/3` rounds rows 1 and 2 to `1.0 + e`).
+    assert!(matches!(
+        CellGrid::new([0.0, 1.0, 1.0, 1.0 + 2.0 * e], 1, 3, &[1.0, 2.0, 3.0]),
+        Err(GridError::InvalidCellSize { .. })
+    ));
+    assert!(matches!(
+        NodeGrid::vertices([0.0, 1.0, 1.0, 1.0 + 2.0 * e], 2, 4, vec![0.0; 8]),
+        Err(GridError::InvalidCellSize { .. })
+    ));
+    assert!(matches!(
+        NodeGrid::pixel_centers([0.0, 1.0, 1.0, 1.0 + 2.0 * e], 2, 3, vec![0.0; 6]),
+        Err(GridError::InvalidCellSize { .. })
+    ));
+
+    // Valid 1-ULP spacing produces strictly monotonic boundaries and must be accepted.
+    let ok_cells = CellGrid::new([1.0, 0.0, 1.0 + 3.0 * e, 1.0], 3, 1, &[1.0, 2.0, 3.0]).unwrap();
+    assert!(ok_cells.raster.node_xy(0, 0)[0] < ok_cells.raster.node_xy(1, 0)[0]);
+    assert!(ok_cells.raster.node_xy(1, 0)[0] < ok_cells.raster.node_xy(2, 0)[0]);
+    assert!(ok_cells.raster.node_xy(2, 0)[0] < ok_cells.raster.node_xy(3, 0)[0]);
+
+    // Valid small-step grids near 0 must still be accepted.
+    assert!(CellGrid::new([0.0, 0.0, 1e-200, 1e-200], 4, 4, vec![0.0; 16]).is_ok());
+    assert!(NodeGrid::vertices([0.0, 0.0, 1e-200, 1e-200], 4, 4, vec![0.0; 16]).is_ok());
+    assert!(NodeGrid::pixel_centers([0.0, 0.0, 1e-200, 1e-200], 4, 4, vec![0.0; 16]).is_ok());
+    assert!(CellGrid::new([0.0, 0.0, f64::from_bits(1), 1.0], 1, 1, &[1.0]).is_ok());
+}
