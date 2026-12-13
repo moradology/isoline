@@ -519,3 +519,37 @@ fn mvt_narrow_mouthed_bay_stays_open_as_hole_not_solid_exterior() {
         "left solid body outside bay must be covered"
     );
 }
+
+/// Regression oracle for #49: integer quantization can move a hole vertex (`[4, 2.3]` -> `[4, 2]`)
+/// outside its exterior diagonal (`y = 2.2` at `x = 4`), causing the hole to cross the exterior
+/// while both individual rings stay simple.
+#[test]
+#[ignore = "tracks #49: MVT quantization moves hole vertex outside exterior"]
+fn mvt_quantization_hole_stays_inside_exterior_49() {
+    let exterior = vec![
+        [1.0, 1.0],
+        [11.0, 5.0],
+        [11.0, 11.0],
+        [1.0, 11.0],
+        [1.0, 1.0],
+    ];
+    let hole = vec![[4.0, 2.3], [3.0, 6.0], [6.0, 6.0], [4.0, 2.3]];
+    let geom = encode_polys(&[vec![exterior, hole]], 4096, 64);
+    let rings = decode_mvt_polygon_rings(&geom);
+    let exteriors: Vec<&Vec<[i32; 2]>> =
+        rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
+    let holes: Vec<&Vec<[i32; 2]>> =
+        rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();
+    assert_eq!(exteriors.len(), 1);
+    for h in &holes {
+        for &[hx, hy] in *h {
+            let inside_or_boundary = point_in_ring(hx as f64, hy as f64, exteriors[0])
+                || exteriors[0].contains(&[hx, hy]);
+            assert!(
+                inside_or_boundary,
+                "quantized hole vertex ({hx}, {hy}) escaped exterior {:?}",
+                exteriors[0]
+            );
+        }
+    }
+}
