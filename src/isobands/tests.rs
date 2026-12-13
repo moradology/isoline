@@ -285,3 +285,27 @@ fn empty_output_does_not_reserve_per_break_pair() {
     assert!(out.is_empty());
     assert_eq!(out.capacity(), 0);
 }
+
+#[test]
+fn threshold_tie_cancels_antiparallel_border_spike_and_splits_pinch_junctions() {
+    // 3x2 grid where the left cell [0,0; 1,1] has a threshold tie on the bottom border.
+    // Antiparallel half-edges (BL->BR from lo=1 and BR->BL from border) must cancel so
+    // band [1, 2) emits a clean triangle with no repeated vertex or zero-width spike.
+    let grid = NodeGrid::vertices(
+        [0.0, 0.0, 2.0, 1.0],
+        3,
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0],
+    )
+    .unwrap();
+    let bands = grid
+        .isobands_with_limits(&[0.0, 1.0, 2.0, 3.0], Limits::UNLIMITED)
+        .unwrap();
+    let band12 = bands
+        .iter()
+        .find(|b| b.lower == 1.0 && b.upper == 2.0)
+        .expect("band [1, 2)");
+    assert_eq!(band12.polygons.len(), 1);
+    let ext = &band12.polygons[0].exterior;
+    assert_eq!(ext.len(), 4, "expected simple triangle, got {ext:?}");
+}

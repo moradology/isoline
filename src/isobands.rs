@@ -44,6 +44,7 @@ struct DirSeg {
 
 struct BandScratch {
     segs: Vec<DirSeg>,
+    canceled: Vec<bool>,
     out_adj: HashMap<TopoVertex, Vec<usize>>,
     visited: Vec<bool>,
 }
@@ -52,6 +53,7 @@ impl BandScratch {
     fn new() -> Self {
         Self {
             segs: Vec::new(),
+            canceled: Vec::new(),
             out_adj: HashMap::new(),
             visited: Vec::new(),
         }
@@ -59,6 +61,7 @@ impl BandScratch {
 
     fn clear(&mut self) {
         self.segs.clear();
+        self.canceled.clear();
         self.out_adj.clear();
         self.visited.clear();
     }
@@ -76,6 +79,16 @@ impl BandScratch {
         if u == v {
             return;
         }
+        // Cancel exact antiparallel half-edges (e.g. a threshold-tie segment snapped onto a
+        // domain/nodata border or shared cell edge in the opposite direction) so zero-width
+        // spikes never attach to adjacent polygons.
+        if let Some(rev_list) = self.out_adj.get_mut(&v)
+            && let Some(pos) = rev_list.iter().position(|&idx| self.segs[idx].v == u)
+        {
+            let rev_idx = rev_list.swap_remove(pos);
+            self.canceled[rev_idx] = true;
+            return;
+        }
         let idx = self.segs.len();
         self.segs.push(DirSeg {
             u,
@@ -85,6 +98,7 @@ impl BandScratch {
             gu,
             gv,
         });
+        self.canceled.push(false);
         self.out_adj.entry(u).or_default().push(idx);
     }
 }
@@ -390,17 +404,56 @@ pub(crate) struct TracedRing {
 }
 
 /// Trace closed directed loops from half-edges, breaking ties at pinch corners via rightmost turn
-/// (smallest CCW angle from incoming back-vector in `(col, row)` Y-down space).
+/// (smallest CCW angle from incoming back-vector in `(col, row)` Y-down space) and splitting
+/// revisited multi-outgoing junctions into separate simple rings.
 fn trace_closed_rings(
     scratch: &mut BandScratch,
     budget: &mut Budget,
 ) -> Result<Vec<TracedRing>, Error> {
     let segs = &scratch.segs;
+    let canceled = &scratch.canceled;
     let out_adj = &scratch.out_adj;
     let visited = &mut scratch.visited;
     visited.clear();
-    visited.resize(segs.len(), false);
+    visited.extend_from_slice(canceled);
     let mut rings = Vec::new();
+    let mut junctions: HashMap<TopoVertex, usize> = HashMap::new();
+
+    fn emit_ring(
+        world_slice: &[[f64; 2]],
+        grid_slice: &[[f64; 2]],
+        budget: &mut Budget,
+        rings: &mut Vec<TracedRing>,
+    ) -> Result<(), Error> {
+        if world_slice.len() < 3 {
+            return Ok(());
+        }
+        let g_area2 = shoelace_2x_f64(grid_slice);
+        let g_noise = area_noise(grid_slice, grid_magnitude(grid_slice));
+        if g_area2.abs() > g_noise {
+            // North-up affine (`step_x > 0`, `step_y < 0`) flips orientation.
+            let w_area2 = shoelace_2x_f64(world_slice);
+            // The world vertices are taken as the represented points, so only the
+            // arithmetic error of the shoelace sum itself applies (not the absolute
+            // coordinate magnitude, which would erase a small ring far from the origin).
+            let visible = w_area2 * g_area2 < 0.0 && w_area2.abs() > area_noise(world_slice, 0.0);
+            let mut world = Vec::with_capacity(world_slice.len() + 1);
+            world.extend_from_slice(world_slice);
+            world.push(world_slice[0]);
+            let mut grid = Vec::with_capacity(grid_slice.len() + 1);
+            grid.extend_from_slice(grid_slice);
+            grid.push(grid_slice[0]);
+            budget.charge_vertices(1)?;
+            rings.push(TracedRing {
+                world,
+                grid,
+                area2: g_area2,
+                noise: g_noise,
+                visible,
+            });
+        }
+        Ok(())
+    }
 
     for start_idx in 0..segs.len() {
         if visited[start_idx] {
@@ -409,6 +462,7 @@ fn trace_closed_rings(
         visited[start_idx] = true;
         let first = &segs[start_idx];
         let start_v = first.u;
+        let mut verts = vec![first.u, first.v];
         let mut pts = vec![first.pu, first.pv];
         let mut g_pts = vec![first.gu, first.gv];
         let mut cur_v = first.v;
@@ -416,11 +470,31 @@ fn trace_closed_rings(
         let mut cur_g = first.gv;
 
         budget.charge_vertices(2)?;
+        junctions.clear();
 
         while cur_v != start_v {
             let Some(cands) = out_adj.get(&cur_v) else {
                 break;
             };
+            if cands.len() > 1 {
+                let pos = verts.len() - 1;
+                if let Some(&first_pos) = junctions.get(&cur_v) {
+                    emit_ring(
+                        &pts[first_pos..pos],
+                        &g_pts[first_pos..pos],
+                        budget,
+                        &mut rings,
+                    )?;
+                    for v in &verts[first_pos + 1..pos] {
+                        junctions.remove(v);
+                    }
+                    verts.truncate(first_pos + 1);
+                    pts.truncate(first_pos + 1);
+                    g_pts.truncate(first_pos + 1);
+                } else {
+                    junctions.insert(cur_v, pos);
+                }
+            }
             let Some(next_idx) =
                 super::take_rightmost_unvisited(prev_g, cur_g, cands, visited, |i| segs[i].gv)
             else {
@@ -431,33 +505,15 @@ fn trace_closed_rings(
             prev_g = cur_g;
             cur_g = ns.gv;
             if cur_v != start_v {
+                verts.push(cur_v);
                 pts.push(ns.pv);
                 g_pts.push(ns.gv);
                 budget.charge_vertices(1)?;
             }
         }
 
-        if cur_v == start_v && pts.len() >= 3 {
-            let g_area2 = shoelace_2x_f64(&g_pts);
-            let g_noise = area_noise(&g_pts, grid_magnitude(&g_pts));
-            if g_area2.abs() > g_noise {
-                // North-up affine (`step_x > 0`, `step_y < 0`) flips orientation.
-                let w_area2 = shoelace_2x_f64(&pts);
-                // The world vertices are taken as the represented points, so only the
-                // arithmetic error of the shoelace sum itself applies (not the absolute
-                // coordinate magnitude, which would erase a small ring far from the origin).
-                let visible = w_area2 * g_area2 < 0.0 && w_area2.abs() > area_noise(&pts, 0.0);
-                pts.push(pts[0]);
-                g_pts.push(g_pts[0]);
-                budget.charge_vertices(1)?;
-                rings.push(TracedRing {
-                    world: pts,
-                    grid: g_pts,
-                    area2: g_area2,
-                    noise: g_noise,
-                    visible,
-                });
-            }
+        if cur_v == start_v {
+            emit_ring(&pts, &g_pts, budget, &mut rings)?;
         }
     }
 
