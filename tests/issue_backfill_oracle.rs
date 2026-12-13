@@ -199,7 +199,6 @@ mod mvt_helpers {
 
 #[cfg(feature = "mvt")]
 #[test]
-#[ignore = "tracks #34: integer quantization can turn valid polygons into self-intersecting MVT 2.1 rings"]
 fn issue_34_mvt_quantization_must_not_emit_self_intersecting_ring() {
     let exterior = vec![
         [1.0, 1.0],

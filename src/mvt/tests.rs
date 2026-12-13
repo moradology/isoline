@@ -971,3 +971,106 @@ fn line_clipping_preserves_separate_fragments_on_exit_and_reentry() {
         vec![vec![[2, 4], [0, 4]], vec![[0, 4], [2, 4]]]
     );
 }
+
+#[test]
+fn quantization_repair_retains_valid_geometry_and_fixes_self_intersections() {
+    // Positive control: unambiguous valid polygons (concave shell + interior hole) must be
+    // preserved with exact CW/CCW winding and exact area (never dropped or altered).
+    let valid_ext = vec![
+        [10.0, 10.0],
+        [90.0, 10.0],
+        [90.0, 90.0],
+        [50.0, 60.0],
+        [10.0, 90.0],
+        [10.0, 10.0],
+    ];
+    let valid_hole = vec![
+        [30.0, 20.0],
+        [70.0, 20.0],
+        [70.0, 40.0],
+        [30.0, 40.0],
+        [30.0, 20.0],
+    ];
+    let valid_rings = decode_polygon_rings(&encode_polys(&[vec![valid_ext, valid_hole]], 4096, 64));
+    assert_eq!(
+        valid_rings.len(),
+        2,
+        "valid exterior + hole must be retained"
+    );
+    assert_eq!(
+        shoelace_2x_i128(&valid_rings[0]),
+        2 * (80 * 80 - 40 * 30),
+        "valid exterior must preserve exact CW area"
+    );
+    assert_eq!(
+        shoelace_2x_i128(&valid_rings[1]),
+        -2 * (40 * 20),
+        "valid hole must preserve exact CCW area"
+    );
+
+    // Issue #34: quantization moves (4.0, 2.3) -> (4, 2) across diagonal (1,1)->(11,5).
+    // Repair must NOT drop the polygon; it must split at (4, 2) into two simple CW arms
+    // with total 2*area = 30 + 42 = 72 (area 36, matching original ~35).
+    let chevron = vec![
+        [1.0, 1.0],
+        [11.0, 5.0],
+        [11.0, 11.0],
+        [4.0, 2.3],
+        [1.0, 11.0],
+        [1.0, 1.0],
+    ];
+    let repaired = decode_polygon_rings(&encode_polys(&[vec![chevron]], 4096, 64));
+    assert_eq!(
+        repaired.len(),
+        2,
+        "repaired #34 chevron must retain both solid arms, got {repaired:?}"
+    );
+    let mut areas: Vec<i128> = repaired.iter().map(|r| shoelace_2x_i128(r)).collect();
+    areas.sort();
+    assert_eq!(areas, vec![30, 42], "repaired #34 arm areas: {repaired:?}");
+}
+
+#[test]
+fn quantization_repair_handles_escaped_holes_and_overlapping_holes() {
+    // 1. Hole poking deeply outside the exterior is clipped cleanly into a notch on the shell.
+    let shell = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+    let poked_hole = vec![[4.0, -2.0], [2.0, 6.0], [6.0, 6.0]];
+    let notched = decode_polygon_rings(&encode_polys(&[vec![shell.clone(), poked_hole]], 64, 8));
+    assert_eq!(
+        notched.len(),
+        1,
+        "hole poking outside top edge must become a notched exterior, got {notched:?}"
+    );
+    assert!(shoelace_2x_i128(&notched[0]) > 0);
+    for &[x, y] in &notched[0] {
+        assert!(
+            (0..=10).contains(&x) && (0..=10).contains(&y),
+            "escaped hole vertex ({x}, {y}) must not survive outside exterior"
+        );
+    }
+
+    // 2. Hole completely outside the exterior (no edge crossings) is dropped while shell stays.
+    let stray_hole = vec![[20.0, 20.0], [25.0, 20.0], [25.0, 25.0], [20.0, 25.0]];
+    let kept = decode_polygon_rings(&encode_polys(&[vec![shell.clone(), stray_hole]], 64, 8));
+    assert_eq!(
+        kept.len(),
+        1,
+        "stray outside hole must be dropped: {kept:?}"
+    );
+    assert_eq!(shoelace_2x_i128(&kept[0]), 200);
+
+    // 3. Two overlapping holes inside the exterior merge into one simple CCW hole with union area.
+    let h1 = vec![[2.0, 2.0], [6.0, 2.0], [6.0, 6.0], [2.0, 6.0]];
+    let h2 = vec![[4.0, 4.0], [8.0, 4.0], [8.0, 8.0], [4.0, 8.0]];
+    let merged = decode_polygon_rings(&encode_polys(&[vec![shell, h1, h2]], 64, 8));
+    let exts: Vec<_> = merged.iter().filter(|r| shoelace_2x_i128(r) > 0).collect();
+    let holes: Vec<_> = merged.iter().filter(|r| shoelace_2x_i128(r) < 0).collect();
+    assert_eq!(exts.len(), 1);
+    assert_eq!(
+        holes.len(),
+        1,
+        "overlapping holes must merge into 1 hole: {merged:?}"
+    );
+    // Union of two 4x4 squares overlapping on a 2x2 square has area 16 + 16 - 4 = 28 -> 2*area = -56.
+    assert_eq!(shoelace_2x_i128(holes[0]), -56);
+}
