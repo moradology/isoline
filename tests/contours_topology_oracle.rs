@@ -42,18 +42,39 @@ impl SplitMix64 {
 fn bilinear_at(vals: &[f64], w: usize, h: usize, x: f64, y: f64) -> Option<f64> {
     let fx = x.clamp(0.0, (w - 1) as f64);
     let fy = ((h - 1) as f64 - y).clamp(0.0, (h - 1) as f64);
-    let c0 = (fx.floor() as usize).min(w - 2);
-    let r0 = (fy.floor() as usize).min(h - 2);
-    let tx = (fx - c0 as f64).clamp(0.0, 1.0);
-    let ty = (fy - r0 as f64).clamp(0.0, 1.0);
-    let v00 = vals[r0 * w + c0];
-    let v10 = vals[r0 * w + c0 + 1];
-    let v01 = vals[(r0 + 1) * w + c0];
-    let v11 = vals[(r0 + 1) * w + c0 + 1];
-    if !(v00.is_finite() && v10.is_finite() && v01.is_finite() && v11.is_finite()) {
-        return None;
+    let c_floor = (fx.floor() as usize).min(w - 2);
+    let r_floor = (fy.floor() as usize).min(h - 2);
+
+    let mut cols = [c_floor, c_floor];
+    let mut n_cols = 1usize;
+    if c_floor > 0 && (fx - c_floor as f64).abs() <= 1e-9 {
+        cols[n_cols] = c_floor - 1;
+        n_cols += 1;
     }
-    Some((1.0 - ty) * ((1.0 - tx) * v00 + tx * v10) + ty * ((1.0 - tx) * v01 + tx * v11))
+    let mut rows = [r_floor, r_floor];
+    let mut n_rows = 1usize;
+    if r_floor > 0 && (fy - r_floor as f64).abs() <= 1e-9 {
+        rows[n_rows] = r_floor - 1;
+        n_rows += 1;
+    }
+
+    for &r0 in &rows[..n_rows] {
+        for &c0 in &cols[..n_cols] {
+            let v00 = vals[r0 * w + c0];
+            let v10 = vals[r0 * w + c0 + 1];
+            let v01 = vals[(r0 + 1) * w + c0];
+            let v11 = vals[(r0 + 1) * w + c0 + 1];
+            if !(v00.is_finite() && v10.is_finite() && v01.is_finite() && v11.is_finite()) {
+                continue;
+            }
+            let tx = (fx - c0 as f64).clamp(0.0, 1.0);
+            let ty = (fy - r0 as f64).clamp(0.0, 1.0);
+            return Some(
+                (1.0 - ty) * ((1.0 - tx) * v00 + tx * v10) + ty * ((1.0 - tx) * v01 + tx * v11),
+            );
+        }
+    }
+    None
 }
 
 fn on_boundary_or_nan(vals: &[f64], w: usize, h: usize, [x, y]: [f64; 2]) -> bool {
@@ -143,7 +164,7 @@ fn check_contours(vals: &[f64], w: usize, h: usize, levels: &[f64], v: &mut Viol
                 }
             }
             if pts.iter().any(|&[x, y]| {
-                bilinear_at(vals, w, h, x, y).is_some_and(|val| (val - cnt.level).abs() > 1e-9)
+                bilinear_at(vals, w, h, x, y).is_none_or(|val| (val - cnt.level).abs() > 1e-9)
             }) {
                 v.level_mismatch += 1;
             }
@@ -337,7 +358,6 @@ fn seeded_500_grid_contour_topology_sweep() {
 /// ridge must split into 2 separate closed loops with no self-retracing bridge segment
 /// `(2, 1) <-> (3, 1)`.
 #[test]
-#[ignore = "tracks #48: threshold-tie bridges between contour lobes survive PR #47 cleanup"]
 fn threshold_tie_bridge_between_two_lobes_splits_into_two_loops_48() {
     let grid = NodeGrid::vertices(
         [0.0, 0.0, 5.0, 2.0],
@@ -357,4 +377,168 @@ fn threshold_tie_bridge_between_two_lobes_splits_into_two_loops_48() {
         "two peaks joined by a zero-width z=1 ridge must emit 2 separate loops, got {:?}",
         contours[0].lines
     );
+}
+
+fn has_antiparallel_retrace(lines: &[Vec<[f64; 2]>]) -> bool {
+    let mut segs: Vec<([u64; 2], [u64; 2])> = Vec::new();
+    for line in lines {
+        for w in line.windows(2) {
+            let a = [w[0][0].to_bits(), w[0][1].to_bits()];
+            let b = [w[1][0].to_bits(), w[1][1].to_bits()];
+            if segs.iter().any(|&(u, v)| u == b && v == a) {
+                return true;
+            }
+            segs.push((a, b));
+        }
+    }
+    false
+}
+
+#[test]
+fn threshold_tie_connectivity_controls_and_perturbations_48() {
+    use isoline::geom::shoelace_2x_f64;
+
+    // Positive controls: zero-width threshold-tie bridges and single-vertex pinches split
+    // into 2 simple loops with consistent high-on-right orientation and no retracing.
+    let vertical_bridge = vec![
+        0.0, 0.0, 0.0, //
+        0.0, 2.0, 0.0, //
+        0.0, 1.0, 0.0, //
+        0.0, 1.0, 0.0, //
+        0.0, 2.0, 0.0, //
+        0.0, 0.0, 0.0, //
+    ];
+    let g = NodeGrid::vertices([0.0, 0.0, 2.0, 5.0], 3, 6, &vertical_bridge).unwrap();
+    let res = g.contours(&[1.0]).unwrap();
+    assert_eq!(res[0].lines.len(), 2);
+    assert!(!has_antiparallel_retrace(&res[0].lines));
+    for ring in &res[0].lines {
+        assert_eq!(ring.first(), ring.last());
+        assert!(
+            shoelace_2x_f64(ring) < 0.0,
+            "peak loop must be CW (high on right) in Y-up"
+        );
+    }
+
+    let three_node_bridge = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 1.0, 1.0, 1.0, 2.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+    ];
+    let g = NodeGrid::vertices([0.0, 0.0, 6.0, 2.0], 7, 3, &three_node_bridge).unwrap();
+    let res = g.contours(&[1.0]).unwrap();
+    assert_eq!(res[0].lines.len(), 2);
+    assert!(!has_antiparallel_retrace(&res[0].lines));
+
+    // L-shaped bridge has a 3-corner cell at the bend (like `t_ridge`), so marching squares
+    // forms 2 peak loops + 1 clean corner triangle, with zero retracing edges.
+    let l_bridge = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 1.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 2.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+    ];
+    let g = NodeGrid::vertices([0.0, 0.0, 4.0, 4.0], 5, 5, &l_bridge).unwrap();
+    let res = g.contours(&[1.0]).unwrap();
+    assert_eq!(res[0].lines.len(), 3);
+    assert!(!has_antiparallel_retrace(&res[0].lines));
+    for ring in &res[0].lines {
+        assert_eq!(ring.first(), ring.last());
+        assert!(shoelace_2x_f64(ring) < 0.0);
+    }
+
+    // Single-vertex pinch between two peaks -> 2 CW loops.
+    let peak_pinch = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 1.0, 2.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, //
+    ];
+    let g = NodeGrid::vertices([0.0, 0.0, 4.0, 2.0], 5, 3, &peak_pinch).unwrap();
+    let res = g.contours(&[1.0]).unwrap();
+    assert_eq!(res[0].lines.len(), 2);
+    assert!(!has_antiparallel_retrace(&res[0].lines));
+    for ring in &res[0].lines {
+        assert_eq!(ring.first(), ring.last());
+        assert!(shoelace_2x_f64(ring) < 0.0);
+    }
+
+    // Single-vertex pinch between two depressions -> 2 CCW loops (high outside on right).
+    let hole_pinch = vec![
+        2.0, 2.0, 2.0, 2.0, 2.0, //
+        2.0, 0.0, 1.0, 0.0, 2.0, //
+        2.0, 2.0, 2.0, 2.0, 2.0, //
+    ];
+    let g = NodeGrid::vertices([0.0, 0.0, 4.0, 2.0], 5, 3, &hole_pinch).unwrap();
+    let res = g.contours(&[1.0]).unwrap();
+    assert_eq!(res[0].lines.len(), 2);
+    assert!(!has_antiparallel_retrace(&res[0].lines));
+    for ring in &res[0].lines {
+        assert_eq!(ring.first(), ring.last());
+        assert!(
+            shoelace_2x_f64(ring) > 0.0,
+            "depression loop must be CCW (high on right) in Y-up"
+        );
+    }
+
+    // Negative controls: genuine positive-width bridges stay 1 single loop.
+    let wide_bridge = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 1.5, 1.5, 2.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+    ];
+    let g = NodeGrid::vertices([0.0, 0.0, 5.0, 2.0], 6, 3, &wide_bridge).unwrap();
+    let res = g.contours(&[1.0]).unwrap();
+    assert_eq!(res[0].lines.len(), 1);
+    assert!(shoelace_2x_f64(&res[0].lines[0]) < 0.0);
+
+    let diag_connected = vec![
+        0.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 1.0, 0.0, //
+        0.0, 1.0, 2.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, //
+    ];
+    let g = NodeGrid::vertices([0.0, 0.0, 3.0, 3.0], 4, 4, &diag_connected).unwrap();
+    let res = g.contours(&[1.0]).unwrap();
+    assert_eq!(res[0].lines.len(), 1);
+    assert!(shoelace_2x_f64(&res[0].lines[0]) < 0.0);
+
+    // Threshold perturbations on the #48 bridge and pinch grids:
+    // z < 1 merges into 1 loop; z == 1 and z > 1 split into 2 loops.
+    let bridge_48 = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 1.0, 1.0, 2.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+    ];
+    let g_bridge = NodeGrid::vertices([0.0, 0.0, 5.0, 2.0], 6, 3, &bridge_48).unwrap();
+    let g_pinch = NodeGrid::vertices([0.0, 0.0, 4.0, 2.0], 5, 3, &peak_pinch).unwrap();
+    for g in [&g_bridge, &g_pinch] {
+        assert_eq!(g.contours(&[1.0 - 1e-6]).unwrap()[0].lines.len(), 1);
+        assert_eq!(g.contours(&[1.0]).unwrap()[0].lines.len(), 2);
+        assert_eq!(g.contours(&[1.0 + 1e-6]).unwrap()[0].lines.len(), 2);
+    }
+
+    // Open-line orientation control: high side is always on the right in Y-up world space.
+    let right_high =
+        NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.0, 2.0, 0.0, 2.0]).unwrap();
+    assert_eq!(
+        right_high.contours(&[1.0]).unwrap()[0].lines,
+        vec![vec![[0.5, 0.0], [0.5, 1.0]]]
+    );
+    let left_high =
+        NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![2.0, 0.0, 2.0, 0.0]).unwrap();
+    assert_eq!(
+        left_high.contours(&[1.0]).unwrap()[0].lines,
+        vec![vec![[0.5, 1.0], [0.5, 0.0]]]
+    );
+}
+
+#[test]
+fn nodata_adjacent_vertex_level_check_48() {
+    let vals = vec![0.0, 0.0, f64::NAN, 2.0, 2.0, f64::NAN];
+    assert_eq!(bilinear_at(&vals, 3, 2, 1.0, 0.5), Some(1.0));
+    let mut v = Violations::default();
+    check_contours(&vals, 3, 2, &[1.0], &mut v);
+    assert_eq!(v.total_lines, 1);
+    assert_eq!(v.total(), 0);
 }

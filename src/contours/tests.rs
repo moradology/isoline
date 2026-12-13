@@ -22,7 +22,8 @@ fn offset_ramp_and_asymmetric_saddle_cross_the_expected_edges() {
     let z = 1e9;
     let ramp = cell(vec![z - 0.5, z + 0.5, z - 0.5, z + 0.5]);
     let lines = &ramp.contours_with_limits(&[z], Limits::UNLIMITED).unwrap()[0].lines;
-    assert_eq!(lines, &[vec![[0.5, 1.0], [0.5, 0.0]]]);
+    // Directed isoline keeps the high side (`x = 1`) on the right -> bottom to top.
+    assert_eq!(lines, &[vec![[0.5, 0.0], [0.5, 1.0]]]);
 
     for scale in [1.0, 1e-200, 1e200] {
         let saddle = cell(vec![10.0 * scale, -4.0 * scale, -4.0 * scale, scale]);
