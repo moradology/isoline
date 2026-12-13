@@ -233,7 +233,6 @@ fn issue_35_mvt_in_bbox_must_clip_huge_finite_world_coords_without_overflow() {
 }
 
 #[test]
-#[ignore = "tracks #36: resolvable step check accepts coincident cell boundaries and emits zero-area polygons"]
 fn issue_36_grid_must_reject_unresolvable_step_producing_coincident_boundaries() {
     let e = f64::EPSILON;
     let res = CellGrid::new([1.0, 0.0, 1.0 + 2.0 * e, 1.0], 3, 1, &[1.0, 2.0, 3.0]);
@@ -244,7 +243,6 @@ fn issue_36_grid_must_reject_unresolvable_step_producing_coincident_boundaries()
 }
 
 #[test]
-#[ignore = "tracks #44: grid-space area_noise bound scales as n * L^2 and discards valid long thin isobands"]
 fn issue_44_isobands_must_not_discard_valid_long_thin_band() {
     let w = 32769;
     let mut values = vec![0.0; w];
