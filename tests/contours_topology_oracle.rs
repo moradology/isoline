@@ -332,3 +332,29 @@ fn seeded_500_grid_contour_topology_sweep() {
         v.level_mismatch,
     );
 }
+
+/// Regression oracle for #48: two contour lobes joined by a zero-width threshold-equal
+/// ridge must split into 2 separate closed loops with no self-retracing bridge segment
+/// `(2, 1) <-> (3, 1)`.
+#[test]
+#[ignore = "tracks #48: threshold-tie bridges between contour lobes survive PR #47 cleanup"]
+fn threshold_tie_bridge_between_two_lobes_splits_into_two_loops_48() {
+    let grid = NodeGrid::vertices(
+        [0.0, 0.0, 5.0, 2.0],
+        6,
+        3,
+        vec![
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0,
+        ],
+    )
+    .unwrap();
+    let contours = grid.contours(&[1.0]).unwrap();
+    assert_eq!(contours.len(), 1);
+    assert_eq!(
+        contours[0].lines.len(),
+        2,
+        "two peaks joined by a zero-width z=1 ridge must emit 2 separate loops, got {:?}",
+        contours[0].lines
+    );
+}
