@@ -23,7 +23,7 @@ mvt = []
 geo-types = ["dep:geo-types"]
 
 [dependencies]
-geo-types = { version = "0.7", optional = true, default-features = false }
+geo-types = { version = "0.7.9", optional = true, default-features = false }
 
 [package.metadata.docs.rs]
 all-features = true
