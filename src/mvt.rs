@@ -391,10 +391,26 @@ impl AxisMap {
     }
 }
 
+/// Shift `base` by `frac * (hi - lo)` without overflowing when `hi - lo` exceeds `f64::MAX`,
+/// clamping the result to finite `[-f64::MAX, f64::MAX]`.
+#[inline]
+fn shift_world_bound(base: f64, lo: f64, hi: f64, frac: f64) -> f64 {
+    let span = hi - lo;
+    let raw = if span.is_finite() {
+        base + frac * span
+    } else {
+        let half_span = 0.5 * hi - 0.5 * lo;
+        2.0 * (0.5 * base + frac * half_span)
+    };
+    raw.clamp(-f64::MAX, f64::MAX)
+}
+
 /// Affine transform from north-up world coordinates (`Bbox`) to Y-down MVT tile coordinates
 /// (`[0, extent] x [0, extent]`).
 #[derive(Clone, Copy)]
 struct WorldToTile {
+    bbox: Bbox,
+    ext: f64,
     x: AxisMap,
     y: AxisMap,
 }
@@ -412,9 +428,51 @@ impl WorldToTile {
         }
         let ext = f64::from(extent);
         Some(Self {
+            bbox,
+            ext,
             x: AxisMap::new(bbox.min_x, bbox.max_x, ext, false),
             y: AxisMap::new(bbox.min_y, bbox.max_y, ext, true),
         })
+    }
+
+    /// World-space clip rectangle strictly containing the preimage of
+    /// `[min_b, max_b] x [min_b, max_b]`, padded outward by 1 tile unit and 1 ULP so
+    /// pre-clipping in world space never trims geometry inside the tile clip window while
+    /// keeping every surviving vertex finite under [`Self::map`].
+    fn world_clip_rect(self, min_b: f64, max_b: f64) -> [f64; 4] {
+        let t_lo = min_b - 1.0;
+        let t_hi = max_b + 1.0;
+        let f_lo = t_lo / self.ext;
+        let f_hi = (t_hi - self.ext) / self.ext;
+
+        let x_lo = shift_world_bound(self.bbox.min_x, self.bbox.min_x, self.bbox.max_x, f_lo);
+        let x_hi = shift_world_bound(self.bbox.max_x, self.bbox.min_x, self.bbox.max_x, f_hi);
+        // Y is inverted: tile `t_lo` maps to upper world Y, `t_hi` maps to lower world Y.
+        let y_lo = shift_world_bound(self.bbox.min_y, self.bbox.min_y, self.bbox.max_y, -f_hi);
+        let y_hi = shift_world_bound(self.bbox.max_y, self.bbox.min_y, self.bbox.max_y, -f_lo);
+
+        [
+            if x_lo > -f64::MAX {
+                x_lo.next_down()
+            } else {
+                -f64::MAX
+            },
+            if y_lo > -f64::MAX {
+                y_lo.next_down()
+            } else {
+                -f64::MAX
+            },
+            if x_hi < f64::MAX {
+                x_hi.next_up()
+            } else {
+                f64::MAX
+            },
+            if y_hi < f64::MAX {
+                y_hi.next_up()
+            } else {
+                f64::MAX
+            },
+        ]
     }
 
     #[inline(always)]
@@ -594,7 +652,7 @@ impl Layer {
         lines: &[L],
         props: impl IntoIterator<Item = (&'p str, Value)>,
     ) -> bool {
-        let geom = encode_lines_with(lines, self.extent, self.buffer_i32(), |p| p);
+        let geom = encode_lines_with(lines, self.extent, self.buffer_i32(), None);
         self.push_feature(id, GeomType::LineString, geom, props)
     }
 
@@ -614,7 +672,7 @@ impl Layer {
         let Some(xform) = WorldToTile::from_bbox(bbox.into(), self.extent) else {
             return false;
         };
-        let geom = encode_lines_with(lines, self.extent, self.buffer_i32(), |p| xform.map(p));
+        let geom = encode_lines_with(lines, self.extent, self.buffer_i32(), Some(xform));
         self.push_feature(id, GeomType::LineString, geom, props)
     }
 
@@ -632,7 +690,7 @@ impl Layer {
         polygons: &[Polygon],
         props: impl IntoIterator<Item = (&'p str, Value)>,
     ) -> bool {
-        let geom = encode_polygons_with(polygons, self.extent, self.buffer_i32(), |p| p);
+        let geom = encode_polygons_with(polygons, self.extent, self.buffer_i32(), None);
         self.push_feature(id, GeomType::Polygon, geom, props)
     }
 
@@ -652,7 +710,7 @@ impl Layer {
         let Some(xform) = WorldToTile::from_bbox(bbox.into(), self.extent) else {
             return false;
         };
-        let geom = encode_polygons_with(polygons, self.extent, self.buffer_i32(), |p| xform.map(p));
+        let geom = encode_polygons_with(polygons, self.extent, self.buffer_i32(), Some(xform));
         self.push_feature(id, GeomType::Polygon, geom, props)
     }
 
@@ -1083,44 +1141,19 @@ impl ClipEdge {
     }
 }
 
-/// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`, mapping
-/// coordinates on the fly and ping-ponging two caller-owned scratch buffers (`input`, `output`).
-///
-/// Accepts open or closed rings and skips non-finite vertices. On return, `input` holds the
-/// clipped open ring (empty if clipped away).
-#[allow(clippy::too_many_arguments)]
-fn sutherland_hodgman_clip_ring_into(
-    ring: &[[f64; 2]],
-    map: impl Fn([f64; 2]) -> [f64; 2],
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    input: &mut Vec<[f64; 2]>,
-    output: &mut Vec<[f64; 2]>,
-) {
-    input.clear();
-    for &p in ring {
-        if is_finite_point(p) {
-            let mapped = map(p);
-            if is_finite_point(mapped) {
-                input.push(mapped);
-            }
-        }
-    }
-    if input.len() >= 2 && input.first() == input.last() {
-        input.pop();
-    }
-    if input.len() < 3 {
-        input.clear();
-        return;
-    }
+#[inline]
+fn point_in_rect(p: [f64; 2], rect: [f64; 4]) -> bool {
+    p[0] >= rect[0] && p[0] <= rect[2] && p[1] >= rect[1] && p[1] <= rect[3]
+}
 
+/// Run the 4-edge Sutherland-Hodgman pass on `input` against `rect = [min_x, min_y, max_x, max_y]`,
+/// ping-ponging into `output`. On return, `input` holds the clipped open ring.
+fn sutherland_hodgman_edges(rect: [f64; 4], input: &mut Vec<[f64; 2]>, output: &mut Vec<[f64; 2]>) {
     for edge in [
-        ClipEdge::Left(min_x),
-        ClipEdge::Right(max_x),
-        ClipEdge::Top(min_y),
-        ClipEdge::Bottom(max_y),
+        ClipEdge::Left(rect[0]),
+        ClipEdge::Right(rect[2]),
+        ClipEdge::Top(rect[1]),
+        ClipEdge::Bottom(rect[3]),
     ] {
         if input.len() < 3 {
             input.clear();
@@ -1148,6 +1181,53 @@ fn sutherland_hodgman_clip_ring_into(
         }
         std::mem::swap(input, output);
     }
+}
+
+/// Sutherland-Hodgman polygon ring clipper against `tile_rect`, optionally pre-clipping in world
+/// space before applying [`WorldToTile`] so huge finite world coordinates never overflow to `Inf`.
+///
+/// Accepts open or closed rings and skips non-finite vertices. On return, `input` holds the
+/// clipped open ring in tile space (empty if clipped away).
+fn sutherland_hodgman_clip_ring_into(
+    ring: &[[f64; 2]],
+    world: Option<(WorldToTile, [f64; 4])>,
+    tile_rect: [f64; 4],
+    input: &mut Vec<[f64; 2]>,
+    output: &mut Vec<[f64; 2]>,
+) {
+    input.clear();
+    for &p in ring {
+        if is_finite_point(p) {
+            input.push(p);
+        }
+    }
+    if input.len() >= 2 && input.first() == input.last() {
+        input.pop();
+    }
+    if input.len() < 3 {
+        input.clear();
+        return;
+    }
+
+    if let Some((xform, world_rect)) = world {
+        if !input.iter().all(|&p| point_in_rect(p, world_rect)) {
+            sutherland_hodgman_edges(world_rect, input, output);
+            if input.len() < 3 {
+                input.clear();
+                return;
+            }
+        }
+        input.retain_mut(|p| {
+            *p = xform.map(*p);
+            is_finite_point(*p)
+        });
+        if input.len() < 3 {
+            input.clear();
+            return;
+        }
+    }
+
+    sutherland_hodgman_edges(tile_rect, input, output);
 }
 
 /// Sanitize a quantized integer polygon ring (open loop, without closing duplicate):
@@ -1202,14 +1282,19 @@ pub(crate) fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
 }
 
 /// Quantize, clip to `[-buffer, extent + buffer]`, sanitize, and encode MVT `LineString`
-/// commands, applying `map` on the fly with reusable per-feature buffers.
+/// commands, optionally pre-clipping in world space before applying [`WorldToTile`].
 fn encode_lines_with<L: AsRef<[[f64; 2]]>>(
     lines: &[L],
     extent: u32,
     buffer: i32,
-    map: impl Fn([f64; 2]) -> [f64; 2],
+    xform: Option<WorldToTile>,
 ) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
+    if min_b > max_b {
+        return Vec::new();
+    }
+    let tile_rect = [min_b, min_b, max_b, max_b];
+    let world = xform.map(|x| (x, x.world_clip_rect(min_b, max_b)));
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
@@ -1269,31 +1354,56 @@ fn encode_lines_with<L: AsRef<[[f64; 2]]>>(
                 prev = None;
                 continue;
             }
-            let mapped = map(raw);
-            if !is_finite_point(mapped) {
-                flush_chain(&mut cur, &mut clean);
-                prev = None;
-                continue;
-            }
-            if let Some(p0) = prev {
-                if let Some((a, b)) = clip_segment_rect(p0, mapped, min_b, min_b, max_b, max_b) {
-                    if let Some(&last) = cur.last() {
-                        if (last[0] - a[0]).abs() <= 1e-9 && (last[1] - a[1]).abs() <= 1e-9 {
-                            cur.push(b);
-                        } else {
-                            flush_chain(&mut cur, &mut clean);
-                            cur.push(a);
-                            cur.push(b);
-                        }
+            if let Some(raw0) = prev {
+                let clipped = if let Some((xform, world_rect)) = world {
+                    let w0_in = point_in_rect(raw0, world_rect);
+                    let w1_in = point_in_rect(raw, world_rect);
+                    let world_seg = if w0_in && w1_in {
+                        Some((raw0, raw))
                     } else {
+                        clip_segment_rect(
+                            raw0,
+                            raw,
+                            world_rect[0],
+                            world_rect[1],
+                            world_rect[2],
+                            world_rect[3],
+                        )
+                    };
+                    world_seg.and_then(|(wa, wb)| {
+                        let t0 = xform.map(wa);
+                        let t1 = xform.map(wb);
+                        if !is_finite_point(t0) || !is_finite_point(t1) {
+                            return None;
+                        }
+                        let start_in = w0_in && point_in_rect(t0, tile_rect);
+                        let end_in = w1_in && point_in_rect(t1, tile_rect);
+                        clip_segment_rect(t0, t1, min_b, min_b, max_b, max_b)
+                            .map(|(a, b)| (a, b, start_in, end_in))
+                    })
+                } else {
+                    let start_in = point_in_rect(raw0, tile_rect);
+                    let end_in = point_in_rect(raw, tile_rect);
+                    clip_segment_rect(raw0, raw, min_b, min_b, max_b, max_b)
+                        .map(|(a, b)| (a, b, start_in, end_in))
+                };
+
+                if let Some((a, b, start_in, end_in)) = clipped {
+                    if !start_in {
+                        flush_chain(&mut cur, &mut clean);
+                    }
+                    if cur.is_empty() {
                         cur.push(a);
-                        cur.push(b);
+                    }
+                    cur.push(b);
+                    if !end_in {
+                        flush_chain(&mut cur, &mut clean);
                     }
                 } else {
                     flush_chain(&mut cur, &mut clean);
                 }
             }
-            prev = Some(mapped);
+            prev = Some(raw);
         }
         flush_chain(&mut cur, &mut clean);
     }
@@ -1303,24 +1413,29 @@ fn encode_lines_with<L: AsRef<[[f64; 2]]>>(
 
 #[cfg(test)]
 pub(crate) fn encode_lines(lines: &[Vec<[f64; 2]>], extent: u32, buffer: i32) -> Vec<u32> {
-    encode_lines_with(lines, extent, buffer, |p| p)
+    encode_lines_with(lines, extent, buffer, None)
 }
 
 #[cfg(test)]
 pub(crate) fn encode_polygons(polygons: &[Polygon], extent: u32, buffer: i32) -> Vec<u32> {
-    encode_polygons_with(polygons, extent, buffer, |p| p)
+    encode_polygons_with(polygons, extent, buffer, None)
 }
 
 /// Quantize, Sutherland-Hodgman clip to `[-buffer, extent + buffer]`, sanitize, orient
 /// (MVT 2.1 §4.3.4.4 Y-down: CW exterior `area > 0`, CCW hole `area < 0`), and encode
-/// `Polygon` commands, applying `map` on the fly with reusable per-feature scratch buffers.
+/// `Polygon` commands, optionally pre-clipping in world space before applying [`WorldToTile`].
 fn encode_polygons_with(
     polygons: &[Polygon],
     extent: u32,
     buffer: i32,
-    map: impl Fn([f64; 2]) -> [f64; 2],
+    xform: Option<WorldToTile>,
 ) -> Vec<u32> {
     let (min_b, max_b) = clip_window(extent, buffer);
+    if min_b > max_b {
+        return Vec::new();
+    }
+    let tile_rect = [min_b, min_b, max_b, max_b];
+    let world = xform.map(|x| (x, x.world_clip_rect(min_b, max_b)));
     let mut cmds = Vec::new();
     let mut cx = 0i32;
     let mut cy = 0i32;
@@ -1332,16 +1447,7 @@ fn encode_polygons_with(
         let mut rings = Vec::with_capacity(1 + poly.holes.len());
         let all_rings = std::iter::once(&poly.exterior).chain(&poly.holes);
         for (i, raw) in all_rings.enumerate() {
-            sutherland_hodgman_clip_ring_into(
-                raw,
-                &map,
-                min_b,
-                min_b,
-                max_b,
-                max_b,
-                &mut clip_a,
-                &mut clip_b,
-            );
+            sutherland_hodgman_clip_ring_into(raw, world, tile_rect, &mut clip_a, &mut clip_b);
             let mut ring: Vec<[i32; 2]> = Vec::with_capacity(clip_a.len());
             for &p in &clip_a {
                 if let Some(q) = quantize(p, min_b, max_b)

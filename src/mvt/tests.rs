@@ -911,3 +911,63 @@ fn clip_segment_and_edge_intersect_avoid_cancellation_and_overflow() {
     let q = ClipEdge::Right(4160.0).intersect([-1e20, -1e20], [1e20, 1e20]);
     assert_eq!(q, [4160.0, 4160.0]);
 }
+
+#[test]
+fn push_in_bbox_clips_huge_world_lines_and_polygons_before_normalization() {
+    let bbox = [0.0, 0.0, 1.0, 1.0];
+
+    // Huge horizontal line crossing [0, 1]^2 at y = 0.5 -> tile [0, 2048] -> [4096, 2048].
+    let mut line_layer = Layer::with_extent("l", 4096, 0).unwrap();
+    assert!(line_layer.push_lines_in_bbox(None, &[[[-1e308, 0.5], [1e308, 0.5]]], bbox, []));
+    let tile = encode_tile(&[line_layer]).unwrap();
+    let decoded = &decode_mvt_tile(&tile)[0];
+    assert_eq!(
+        decode_lines_i64(&decoded.features[0].geometry),
+        vec![vec![[0, 2048], [4096, 2048]]]
+    );
+
+    // Huge square covering [0, 1]^2 -> full tile square [0, 4096]^2.
+    let mut poly_layer = Layer::with_extent("p", 4096, 0).unwrap();
+    let huge_square = Polygon {
+        exterior: vec![
+            [-1e308, -1e308],
+            [1e308, -1e308],
+            [1e308, 1e308],
+            [-1e308, 1e308],
+            [-1e308, -1e308],
+        ],
+        holes: Vec::new(),
+    };
+    assert!(poly_layer.push_polygons_in_bbox(None, &[huge_square], bbox, []));
+    let tile = encode_tile(&[poly_layer]).unwrap();
+    let decoded = &decode_mvt_tile(&tile)[0];
+    let rings = decode_polygon_rings(&decoded.features[0].geometry);
+    assert_eq!(rings.len(), 1);
+    assert_eq!(shoelace_2x_i128(&rings[0]), 2 * 4096 * 4096);
+}
+
+#[test]
+fn line_clipping_preserves_separate_fragments_on_exit_and_reentry() {
+    // Exit and re-entry at the exact same quantized boundary coordinate (0, 1) must stay
+    // two separate fragments instead of merging and collapsing as a spike.
+    let mut layer = Layer::with_extent("l", 8, 0).unwrap();
+    let line = vec![[2.0, 1.4], [-1.0, 1.4], [2.0, 1.4]];
+    assert!(layer.push_lines(None, &[line], []));
+    let tile = encode_tile(&[layer]).unwrap();
+    let decoded = &decode_mvt_tile(&tile)[0];
+    assert_eq!(
+        decode_lines_i64(&decoded.features[0].geometry),
+        vec![vec![[2, 1], [0, 1]], vec![[0, 1], [2, 1]]]
+    );
+
+    // Same in world coordinates with a huge exterior vertex that would overflow AxisMap.
+    let mut world_layer = Layer::with_extent("w", 8, 0).unwrap();
+    let world_line = vec![[0.25, 0.5], [-1e308, 0.5], [0.25, 0.5]];
+    assert!(world_layer.push_lines_in_bbox(None, &[world_line], [0.0, 0.0, 1.0, 1.0], []));
+    let tile = encode_tile(&[world_layer]).unwrap();
+    let decoded = &decode_mvt_tile(&tile)[0];
+    assert_eq!(
+        decode_lines_i64(&decoded.features[0].geometry),
+        vec![vec![[2, 4], [0, 4]], vec![[0, 4], [2, 4]]]
+    );
+}

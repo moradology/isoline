@@ -221,7 +221,6 @@ fn issue_34_mvt_quantization_must_not_emit_self_intersecting_ring() {
 
 #[cfg(feature = "mvt")]
 #[test]
-#[ignore = "tracks #35: AxisMap overflows finite world coordinates to Inf before clipping"]
 fn issue_35_mvt_in_bbox_must_clip_huge_finite_world_coords_without_overflow() {
     use isoline::mvt::Layer;
 
@@ -263,7 +262,6 @@ fn issue_44_isobands_must_not_discard_valid_long_thin_band() {
 
 #[cfg(feature = "mvt")]
 #[test]
-#[ignore = "tracks #45: line clipping joins exit and re-entry segments across quantization boundary"]
 fn issue_45_mvt_line_clipping_must_not_join_exit_and_reentry_across_quantization_boundary() {
     use isoline::mvt::Layer;
 
