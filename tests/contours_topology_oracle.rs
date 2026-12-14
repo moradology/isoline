@@ -396,7 +396,15 @@ fn has_antiparallel_retrace(lines: &[Vec<[f64; 2]>]) -> bool {
 
 #[test]
 fn threshold_tie_connectivity_controls_and_perturbations_48() {
-    use isoline::geom::shoelace_2x_f64;
+    fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
+        let n = ring.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum()
+    }
 
     // Positive controls: zero-width threshold-tie bridges and single-vertex pinches split
     // into 2 simple loops with consistent high-on-right orientation and no retracing.

@@ -411,3 +411,41 @@ fn long_thin_axis_aligned_and_diagonal_bands_are_preserved_while_zero_area_rings
     }
     assert_eq!(shoelace_2x_exact_f64(&out_and_back), (0.0, 0));
 }
+
+#[test]
+fn bbox_index_matches_brute_force_containment() {
+    // Deterministic LCG boxes, including nested, duplicate, and degenerate ones.
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as f64 / f64::from(1u32 << 31) * 100.0
+    };
+    let mut boxes = Vec::new();
+    for _ in 0..500 {
+        let (x, y, w, h) = (next(), next(), next() * 0.2, next() * 0.2);
+        boxes.push([x, y, x + w, y + h]);
+    }
+    boxes.push([0.0, 0.0, 200.0, 200.0]);
+    boxes.push(boxes[3]);
+    boxes.push([50.0, 50.0, 50.0, 50.0]);
+    let index = BboxIndex::new(boxes.clone());
+    let mut got = Vec::new();
+    for _ in 0..2_000 {
+        let p = [next() * 1.1, next() * 1.1];
+        index.query(p, &mut got);
+        got.sort_unstable();
+        let want: Vec<usize> = (0..boxes.len())
+            .filter(|&i| {
+                let r = boxes[i];
+                p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3]
+            })
+            .collect();
+        assert_eq!(got, want, "p={p:?}");
+    }
+    index.query([50.0, 50.0], &mut got);
+    assert!(got.contains(&(boxes.len() - 1)));
+    index.query([f64::NAN, 1.0], &mut got);
+    assert!(got.is_empty());
+    BboxIndex::new(Vec::new()).query([0.0, 0.0], &mut got);
+    assert!(got.is_empty());
+}

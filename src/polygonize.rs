@@ -27,15 +27,14 @@ pub(crate) fn polygonize<T: Scalar>(
     let h = grid.height;
     let mut budget = Budget::new(limits, false);
 
-    let mut classes: Vec<Option<i64>> = Vec::with_capacity(w * h);
-    for &raw in grid.values.iter() {
-        let v = raw.to_f64();
-        if v.is_finite() && v >= (i64::MIN as f64) && v < -(i64::MIN as f64) {
-            classes.push(Some(v.round() as i64));
-        } else {
-            classes.push(None);
-        }
-    }
+    // Classify pixels on the fly (no `O(W * H)` side table allocated before the budget is
+    // charged): finite in-range values round to their `i64` class, everything else is nodata.
+    let values = &grid.values;
+    let class_at = |i: usize| -> Option<i64> {
+        let v = values[i].to_f64();
+        (v.is_finite() && v >= (i64::MIN as f64) && v < -(i64::MIN as f64))
+            .then(|| v.round() as i64)
+    };
 
     // Collect directed CW pixel-corner edges per discrete class in one O(W * H) pass.
     type DirectedPixelEdge = ([u32; 2], [u32; 2]);
@@ -43,26 +42,26 @@ pub(crate) fn polygonize<T: Scalar>(
     for r in 0..h {
         let rr = r as u32;
         for c in 0..w {
-            let Some(cls) = classes[r * w + c] else {
+            let Some(cls) = class_at(r * w + c) else {
                 continue;
             };
             let cc = c as u32;
             let edges = by_class.entry(cls).or_default();
             let before = edges.len();
             // Top
-            if r == 0 || classes[(r - 1) * w + c] != Some(cls) {
+            if r == 0 || class_at((r - 1) * w + c) != Some(cls) {
                 edges.push(([cc, rr], [cc + 1, rr]));
             }
             // Right
-            if c + 1 == w || classes[r * w + (c + 1)] != Some(cls) {
+            if c + 1 == w || class_at(r * w + (c + 1)) != Some(cls) {
                 edges.push(([cc + 1, rr], [cc + 1, rr + 1]));
             }
             // Bottom
-            if r + 1 == h || classes[(r + 1) * w + c] != Some(cls) {
+            if r + 1 == h || class_at((r + 1) * w + c) != Some(cls) {
                 edges.push(([cc + 1, rr + 1], [cc, rr + 1]));
             }
             // Left
-            if c == 0 || classes[r * w + (c - 1)] != Some(cls) {
+            if c == 0 || class_at(r * w + (c - 1)) != Some(cls) {
                 edges.push(([cc, rr + 1], [cc, rr]));
             }
             budget.charge_edges(edges.len() - before)?;

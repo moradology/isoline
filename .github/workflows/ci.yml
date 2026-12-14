@@ -111,12 +111,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Packaged files exclude fuzz/, tests/fixtures/, and CI config
+      - name: Packaged files exclude fuzz/, tests/fixtures/, oracle/, and CI config
         shell: bash
         run: |
           set -euo pipefail
           cargo package --list --allow-dirty | tee files.txt
-          ! grep -E '^(fuzz/|\.github/|tests/fixtures/)' files.txt
+          if grep -E '^(fuzz/|\.github/|tests/fixtures/|oracle/)' files.txt; then
+            echo "::error::cargo package includes excluded paths (see above)"
+            exit 1
+          fi
           cargo package --allow-dirty --no-verify
 
   fuzz-smoke:

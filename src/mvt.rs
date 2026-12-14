@@ -999,7 +999,7 @@ fn delta_i32(to: i32, from: i32) -> i32 {
     d.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-use crate::geom::intersect_axis;
+use crate::geom::{ClipEdge, load_open_finite_ring, sutherland_hodgman_edges};
 
 /// Clip a single segment `p0 -> p1` against `[min_x, min_y, max_x, max_y]` by sequential
 /// half-plane clipping with [`ClipEdge::intersect`].
@@ -1032,74 +1032,9 @@ fn clip_segment_rect(
     Some((p0, p1))
 }
 
-#[derive(Clone, Copy)]
-enum ClipEdge {
-    Left(f64),
-    Right(f64),
-    Top(f64),
-    Bottom(f64),
-}
-
-impl ClipEdge {
-    #[inline]
-    fn inside(self, p: [f64; 2]) -> bool {
-        match self {
-            Self::Left(x) => p[0] >= x,
-            Self::Right(x) => p[0] <= x,
-            Self::Top(y) => p[1] >= y,
-            Self::Bottom(y) => p[1] <= y,
-        }
-    }
-
-    #[inline]
-    fn intersect(self, a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
-        match self {
-            Self::Left(x) | Self::Right(x) => [x, intersect_axis(a[0], a[1], b[0], b[1], x)],
-            Self::Top(y) | Self::Bottom(y) => [intersect_axis(a[1], a[0], b[1], b[0], y), y],
-        }
-    }
-}
-
 #[inline]
 fn point_in_rect(p: [f64; 2], rect: [f64; 4]) -> bool {
     p[0] >= rect[0] && p[0] <= rect[2] && p[1] >= rect[1] && p[1] <= rect[3]
-}
-
-/// Run the 4-edge Sutherland-Hodgman pass on `input` against `rect = [min_x, min_y, max_x, max_y]`,
-/// ping-ponging into `output`. On return, `input` holds the clipped open ring.
-fn sutherland_hodgman_edges(rect: [f64; 4], input: &mut Vec<[f64; 2]>, output: &mut Vec<[f64; 2]>) {
-    for edge in [
-        ClipEdge::Left(rect[0]),
-        ClipEdge::Right(rect[2]),
-        ClipEdge::Top(rect[1]),
-        ClipEdge::Bottom(rect[3]),
-    ] {
-        if input.len() < 3 {
-            input.clear();
-            return;
-        }
-        output.clear();
-        let Some(&last) = input.last() else {
-            input.clear();
-            return;
-        };
-        let mut prev = last;
-        let mut prev_in = edge.inside(prev);
-        for &curr in input.iter() {
-            let curr_in = edge.inside(curr);
-            if curr_in {
-                if !prev_in {
-                    output.push(edge.intersect(prev, curr));
-                }
-                output.push(curr);
-            } else if prev_in {
-                output.push(edge.intersect(prev, curr));
-            }
-            prev = curr;
-            prev_in = curr_in;
-        }
-        std::mem::swap(input, output);
-    }
 }
 
 /// Sutherland-Hodgman polygon ring clipper against `tile_rect`, optionally pre-clipping in world
@@ -1114,17 +1049,8 @@ fn sutherland_hodgman_clip_ring_into(
     input: &mut Vec<[f64; 2]>,
     output: &mut Vec<[f64; 2]>,
 ) {
-    input.clear();
-    for &p in ring {
-        if is_finite_point(p) {
-            input.push(p);
-        }
-    }
-    if input.len() >= 2 && input.first() == input.last() {
-        input.pop();
-    }
-    if input.len() < 3 {
-        input.clear();
+    load_open_finite_ring(ring, input);
+    if input.is_empty() {
         return;
     }
 

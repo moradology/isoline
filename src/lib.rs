@@ -7,7 +7,7 @@ mod contours;
 mod error;
 #[cfg(feature = "geo-types")]
 mod geo;
-pub mod geom;
+mod geom;
 mod grid;
 mod isobands;
 mod limits;
@@ -19,6 +19,7 @@ mod polygonize;
 mod varint;
 
 pub use error::{Error, Resource};
+pub use geom::clip_ring;
 pub use grid::{Bbox, CellGrid, GridError, GridValues, NodeGrid, Scalar};
 pub use limits::Limits;
 
