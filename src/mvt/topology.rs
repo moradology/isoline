@@ -2,15 +2,19 @@
 //!
 //! Quantizing floating-point polygon coordinates onto the integer MVT grid can introduce:
 //! - self-intersections within a single ring (issue #34),
-//! - hole vertices that round outside their exterior ring and cross it (issue #49), or
-//! - overlapping holes / escaped degenerate holes.
+//! - hole vertices that round outside their exterior ring and cross it (issue #49),
+//! - overlapping holes / escaped degenerate holes, or
+//! - rings of one feature that touch along a 1D edge or at a T-junction, or polygons of a
+//!   `MultiPolygon` that overlap (issue #70).
 //!
-//! Valid polygons with no edge crossings pass an exact `O(n log n)` sweep-line check and
-//! are preserved untouched. When quantization introduces crossings or self-intersections,
-//! iterative exact `i128` snap-rounding subdivides crossing edges onto the integer grid,
-//! builds the resulting planar subdivision, computes exact face winding numbers, and
-//! extracts the simple MVT 2.1 boundary rings of the positive-winding (`w > 0`) solid
-//! region.
+//! Validation runs once per feature over the rings of all of its polygons. Features whose
+//! rings neither cross nor touch (other than at shared vertices) and whose face winding numbers
+//! stay within `{0, 1}` pass an exact `O(n log n)` sweep-line check and are preserved
+//! untouched. Otherwise iterative exact `i128` snap-rounding subdivides crossing and touching
+//! edges onto the integer grid, builds the resulting planar subdivision, computes exact face
+//! winding numbers, and extracts the simple MVT 2.1 boundary rings of the positive-winding
+//! (`w > 0`) solid region, so that the decoded feature is a valid OGC `Polygon` /
+//! `MultiPolygon`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -175,6 +179,9 @@ struct SweepSeg {
     p: [i32; 2],
     q: [i32; 2],
     ring_idx: usize,
+    /// Winding change when crossing the segment towards larger `y`: `+1` if the ring
+    /// traverses it `p -> q`, `-1` if `q -> p`.
+    dir: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -375,8 +382,14 @@ fn seg_y_cmp_at_x(seg: SweepSeg, sweep_x: i32, y: i32) -> Ordering {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanOutcome {
+    /// No crossings, no touches other than shared vertices, and every face has winding number
+    /// `0` or `1`: exteriors are not nested inside solid area and every hole lies in solid area.
     Clean,
-    CrossRingTouchOnly,
+    /// Every ring is simple and no two rings properly cross, but two rings touch at a
+    /// T-junction or along a collinear 1D overlap, or some face has a winding number outside
+    /// `{0, 1}` (overlapping polygons, a hole outside any exterior, or nested holes).
+    Suspect,
+    /// A ring self-intersects or self-touches, or two rings properly cross.
     NeedsRepair,
 }
 
@@ -394,8 +407,8 @@ struct SweepEvent {
     seg_id: usize,
 }
 
-fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
-    let total_edges: usize = rings.iter().map(Vec::len).sum();
+fn scan_rings_topology<R: AsRef<[[i32; 2]]>>(rings: &[R]) -> ScanOutcome {
+    let total_edges: usize = rings.iter().map(|r| r.as_ref().len()).sum();
     if total_edges < 3 {
         return ScanOutcome::Clean;
     }
@@ -404,6 +417,7 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
     let mut events = Vec::with_capacity(total_edges * 2);
 
     for (ring_idx, ring) in rings.iter().enumerate() {
+        let ring = ring.as_ref();
         let n = ring.len();
         for i in 0..n {
             let a = ring[i];
@@ -411,13 +425,18 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
             if a == b {
                 continue;
             }
-            let (p, q) = if (a[0], a[1]) < (b[0], b[1]) {
-                (a, b)
+            let (p, q, dir) = if (a[0], a[1]) < (b[0], b[1]) {
+                (a, b, 1)
             } else {
-                (b, a)
+                (b, a, -1)
             };
             let seg_id = segs.len();
-            segs.push(SweepSeg { p, q, ring_idx });
+            segs.push(SweepSeg {
+                p,
+                q,
+                ring_idx,
+                dir,
+            });
             if p[0] == q[0] {
                 events.push(SweepEvent {
                     x: p[0],
@@ -467,6 +486,12 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
             }
         }
     };
+
+    // Winding number of the face directly above (towards larger `y`) each non-vertical
+    // segment, valid whenever no crossing or touch has been seen so far.
+    let mut winding_above = vec![0i32; segs.len()];
+    let mut bad_winding = false;
+    let mut starts: Vec<usize> = Vec::new();
 
     let mut verticals: Vec<usize> = Vec::new();
     let mut endpoint_ys: Vec<(i32, usize)> = Vec::new();
@@ -568,27 +593,41 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
             }
         }
 
-        // Phase C: Insert all Start events at `x` (tree order uses advance-to-right).
-        for ev in group {
-            if ev.kind == EventKind::Start {
-                let s = ev.seg_id;
-                let (prev, next) = treap.insert(s, |a, b| cmp_segs_at_x(&segs, a, b, x, false));
-                if let Some(p) = prev
-                    && check_pair(p, s, &mut has_cross_ring_touch)
-                {
-                    return ScanOutcome::NeedsRepair;
-                }
-                if let Some(n) = next
-                    && check_pair(s, n, &mut has_cross_ring_touch)
-                {
-                    return ScanOutcome::NeedsRepair;
-                }
+        // Phase C: Insert all Start events at `x` (tree order uses advance-to-right), bottom
+        // to top so that each segment's predecessor at insertion time is its final lower
+        // neighbour just right of `x`. The face below the new segment is then the face above
+        // that neighbour, which propagates exact winding numbers through the sweep.
+        starts.clear();
+        starts.extend(
+            group
+                .iter()
+                .filter(|ev| ev.kind == EventKind::Start)
+                .map(|ev| ev.seg_id),
+        );
+        if starts.len() > 1 {
+            starts.sort_unstable_by(|&a, &b| cmp_segs_at_x(&segs, a, b, x, false));
+        }
+        for &s in &starts {
+            let (prev, next) = treap.insert(s, |a, b| cmp_segs_at_x(&segs, a, b, x, false));
+            if let Some(p) = prev
+                && check_pair(p, s, &mut has_cross_ring_touch)
+            {
+                return ScanOutcome::NeedsRepair;
             }
+            if let Some(n) = next
+                && check_pair(s, n, &mut has_cross_ring_touch)
+            {
+                return ScanOutcome::NeedsRepair;
+            }
+            let below = prev.map_or(0, |p| winding_above[p]);
+            let above = below + segs[s].dir;
+            winding_above[s] = above;
+            bad_winding |= !(0..=1).contains(&below) || !(0..=1).contains(&above);
         }
     }
 
-    if has_cross_ring_touch {
-        ScanOutcome::CrossRingTouchOnly
+    if has_cross_ring_touch || bad_winding {
+        ScanOutcome::Suspect
     } else {
         ScanOutcome::Clean
     }
@@ -710,34 +749,67 @@ fn collect_snap_splits(edges: &[([i32; 2], [i32; 2], i32)], splits: &mut [Vec<[i
         return any_hit;
     }
 
-    // Sweep-and-prune along the axis with smaller average span, with a hard pair-check cap.
-    let mut sum_dx = 0u128;
-    let mut sum_dy = 0u128;
+    // Uniform grid bucketing with cells about twice the mean edge extent: only edges sharing a
+    // cell are compared, which is near-linear for the short, evenly spread edges of quantized
+    // rings. Edges spanning many cells are compared against everything instead. A hard
+    // pair-check cap bounds pathological pile-ups.
+    const MAX_CELLS_PER_EDGE: i64 = 16;
+    let mut span_sum = 0u128;
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
     for &(a, b, _) in edges {
-        sum_dx += (i128::from(a[0]) - i128::from(b[0])).unsigned_abs();
-        sum_dy += (i128::from(a[1]) - i128::from(b[1])).unsigned_abs();
+        let dx = (i64::from(a[0]) - i64::from(b[0])).unsigned_abs();
+        let dy = (i64::from(a[1]) - i64::from(b[1])).unsigned_abs();
+        span_sum += u128::from(dx.max(dy));
+        min_x = min_x.min(a[0]).min(b[0]);
+        min_y = min_y.min(a[1]).min(b[1]);
     }
-    let axis = usize::from(sum_dy < sum_dx);
+    let cell = ((span_sum / n as u128) as i64).saturating_mul(2).max(1);
+    let cell_of = |v: i32, origin: i32| ((i64::from(v) - i64::from(origin)) / cell) as u32;
 
-    let mut order: Vec<(i32, i32, usize)> = edges
-        .iter()
-        .enumerate()
-        .map(|(i, &(a, b, _))| (a[axis].min(b[axis]), a[axis].max(b[axis]), i))
-        .collect();
-    order.sort_unstable_by_key(|&(lo, hi, _)| (lo, hi));
+    let mut buckets: Vec<(u32, u32, u32)> = Vec::with_capacity(n * 2);
+    let mut long_edges: Vec<usize> = Vec::new();
+    for (i, &(a, b, _)) in edges.iter().enumerate() {
+        let cx0 = cell_of(a[0].min(b[0]), min_x);
+        let cx1 = cell_of(a[0].max(b[0]), min_x);
+        let cy0 = cell_of(a[1].min(b[1]), min_y);
+        let cy1 = cell_of(a[1].max(b[1]), min_y);
+        if i64::from(cx1 - cx0 + 1) * i64::from(cy1 - cy0 + 1) > MAX_CELLS_PER_EDGE {
+            long_edges.push(i);
+            continue;
+        }
+        for cx in cx0..=cx1 {
+            for cy in cy0..=cy1 {
+                buckets.push((cx, cy, i as u32));
+            }
+        }
+    }
+    buckets.sort_unstable();
 
-    let mut active: Vec<(i32, usize)> = Vec::new();
     let mut checks = 0usize;
-    for (lo, hi, i) in order {
-        active.retain(|&(a_hi, _)| a_hi >= lo);
-        for &(_, j) in &active {
+    for run in buckets.chunk_by(|l, r| (l.0, l.1) == (r.0, r.1)) {
+        for (k, &(_, _, i)) in run.iter().enumerate() {
+            for &(_, _, j) in &run[k + 1..] {
+                checks += 1;
+                if checks > MAX_PAIR_CHECKS_PER_PASS {
+                    return any_hit;
+                }
+                record(i as usize, j as usize);
+            }
+        }
+    }
+    for &i in &long_edges {
+        for j in 0..n {
+            // Long-long pairs are visited from both sides; only take them once.
+            if j == i || (j < i && long_edges.binary_search(&j).is_ok()) {
+                continue;
+            }
             checks += 1;
             if checks > MAX_PAIR_CHECKS_PER_PASS {
                 return any_hit;
             }
             record(i, j);
         }
-        active.push((hi, i));
     }
     any_hit
 }
@@ -943,6 +1015,42 @@ fn repair_int_rings(rings: Vec<Vec<[i32; 2]>>) -> Vec<Vec<[i32; 2]>> {
         comp_outer_face.push(outer_f);
     }
 
+    // Winding number of each component's outer face: cast a ray from the component's minimum
+    // vertex against the edges of all other components. Components are visited in ascending
+    // `y` while an active list holds only the edges whose half-open `y` span contains the
+    // ray, keeping this near-linear for features with many disjoint parts.
+    let mut comp_base_w = vec![0i32; comp_min_v.len()];
+    if comp_min_v.len() > 1 {
+        let y_span = |k: usize| {
+            let (a, b, _) = undir[k];
+            (a[1].min(b[1]), a[1].max(b[1]))
+        };
+        let mut by_min_y: Vec<usize> = (0..undir.len())
+            .filter(|&k| undir[k].0[1] != undir[k].1[1])
+            .collect();
+        by_min_y.sort_unstable_by_key(|&k| y_span(k).0);
+        let mut comp_order: Vec<usize> = (0..comp_min_v.len()).collect();
+        comp_order.sort_unstable_by_key(|&cid| comp_min_v[cid][1]);
+        let mut active: Vec<usize> = Vec::new();
+        let mut next = 0usize;
+        for cid in comp_order {
+            let v_min = comp_min_v[cid];
+            while next < by_min_y.len() && y_span(by_min_y[next]).0 <= v_min[1] {
+                active.push(by_min_y[next]);
+                next += 1;
+            }
+            active.retain(|&k| y_span(k).1 > v_min[1]);
+            let mut base_w = 0i32;
+            for &k in &active {
+                if edge_comp[k] != cid {
+                    let (a, b, w) = undir[k];
+                    base_w = base_w.saturating_add(ray_winding_delta(v_min, a, b, w));
+                }
+            }
+            comp_base_w[cid] = base_w;
+        }
+    }
+
     let mut face_winding = vec![0i32; face_edges.len()];
     let mut face_visited = vec![false; face_edges.len()];
     let mut f_queue: VecDeque<usize> = VecDeque::new();
@@ -952,16 +1060,7 @@ fn repair_int_rings(rings: Vec<Vec<[i32; 2]>>) -> Vec<Vec<[i32; 2]>> {
         if outer_f == usize::MAX || face_visited[outer_f] {
             continue;
         }
-        let mut base_w = 0i32;
-        if comp_min_v.len() > 1 {
-            let v_min = comp_min_v[cid];
-            for (k, &(a, b, w)) in undir.iter().enumerate() {
-                if edge_comp[k] != cid {
-                    base_w = base_w.saturating_add(ray_winding_delta(v_min, a, b, w));
-                }
-            }
-        }
-        face_winding[outer_f] = base_w;
+        face_winding[outer_f] = comp_base_w[cid];
         face_visited[outer_f] = true;
         f_queue.push_back(outer_f);
         while let Some(f) = f_queue.pop_front() {
@@ -1054,133 +1153,137 @@ fn trace_simple_rings(dir_edges: &[([i32; 2], [i32; 2])]) -> Vec<Vec<[i32; 2]>> 
     out
 }
 
-/// Check whether a non-crossing hole lies inside (or touches the boundary from inside of) `ext`.
-fn hole_inside_exterior(hole: &[[i32; 2]], ext: &[[i32; 2]], check_all_vertices: bool) -> bool {
+/// Check whether `hole` lies inside `ext`, given that the two rings neither cross nor overlap
+/// along an edge (they may share isolated boundary points).
+///
+/// The hole is then connected and never crosses `ext`'s boundary, and no hole edge midpoint
+/// can lie on that boundary, so a single edge midpoint decides containment exactly in
+/// `O(ext.len())`.
+fn hole_inside_exterior(hole: &[[i32; 2]], ext: &[[i32; 2]]) -> bool {
     if hole.len() < 3 || ext.len() < 3 {
         return false;
     }
-    if check_all_vertices {
-        for &p in hole {
-            if !point_in_or_on_int_ring_2x([i64::from(p[0]) * 2, i64::from(p[1]) * 2], ext) {
-                return false;
-            }
-        }
-        let n = hole.len();
-        for i in 0..n {
-            let a = hole[i];
-            let b = hole[(i + 1) % n];
-            let mid2 = [
-                i64::from(a[0]) + i64::from(b[0]),
-                i64::from(a[1]) + i64::from(b[1]),
-            ];
-            if !point_in_or_on_int_ring_2x(mid2, ext) {
-                return false;
-            }
-        }
-        true
-    } else {
-        // When no edges cross or T-touch between rings, the hole is connected and never crosses
-        // `ext`'s boundary, so a single edge midpoint decides containment exactly in O(ext.len()).
-        let a = hole[0];
-        let b = hole[1];
-        let mid2 = [
-            i64::from(a[0]) + i64::from(b[0]),
-            i64::from(a[1]) + i64::from(b[1]),
-        ];
-        point_in_or_on_int_ring_2x(mid2, ext)
-    }
+    let a = hole[0];
+    let b = hole[1];
+    let mid2 = [
+        i64::from(a[0]) + i64::from(b[0]),
+        i64::from(a[1]) + i64::from(b[1]),
+    ];
+    point_in_or_on_int_ring_2x(mid2, ext)
 }
 
-fn assign_holes_to_exteriors(rings: Vec<IntRing>, check_all_vertices: bool) -> Vec<IntPolygon> {
+/// Group `rings` into `(exterior, holes)` polygons by attaching every hole (`area < 0`) to the
+/// innermost (smallest-area) exterior (`area > 0`) containing it, appending to `out`.
+///
+/// Returns `false` if some hole lies inside no exterior and was dropped.
+fn assign_holes_to_exteriors(rings: Vec<IntRing>, out: &mut Vec<IntPolygon>) -> bool {
     let (exteriors, holes): (Vec<_>, Vec<_>) = rings
         .into_iter()
         .partition(|ring| shoelace_2x_i128(ring) > 0);
     if exteriors.is_empty() {
-        return Vec::new();
+        return holes.is_empty();
     }
+    let base = out.len();
     if holes.is_empty() {
-        return exteriors.into_iter().map(|e| (e, Vec::new())).collect();
+        out.extend(exteriors.into_iter().map(|e| (e, Vec::new())));
+        return true;
     }
 
     let ext_bboxes: Vec<([i32; 2], [i32; 2])> = exteriors.iter().map(|e| ring_bbox(e)).collect();
-    let mut grouped: Vec<IntPolygon> = exteriors.into_iter().map(|e| (e, Vec::new())).collect();
+    // Nested exteriors (an island inside a hole) need the innermost match; a lone exterior
+    // needs no area ranking.
+    let ext_areas: Vec<i128> = if exteriors.len() > 1 {
+        exteriors.iter().map(|e| shoelace_2x_i128(e)).collect()
+    } else {
+        vec![0]
+    };
+    out.extend(exteriors.into_iter().map(|e| (e, Vec::new())));
 
+    let mut all_assigned = true;
     for hole in holes {
         let h_bbox = ring_bbox(&hole);
-        if let Some(ei) = grouped.iter().enumerate().position(|(ei, (ext, _))| {
-            bbox_contains(ext_bboxes[ei], h_bbox)
-                && hole_inside_exterior(&hole, ext, check_all_vertices)
-        }) {
-            grouped[ei].1.push(hole);
+        let innermost = out[base..]
+            .iter()
+            .enumerate()
+            .filter(|&(ei, (ext, _))| {
+                bbox_contains(ext_bboxes[ei], h_bbox) && hole_inside_exterior(&hole, ext)
+            })
+            .min_by_key(|&(ei, _)| ext_areas[ei])
+            .map(|(ei, _)| ei);
+        match innermost {
+            Some(ei) => out[base + ei].1.push(hole),
+            None => all_assigned = false,
         }
     }
-    grouped
+    all_assigned
 }
 
-/// Validate quantized integer rings and repair any self-intersections, exterior/hole
-/// crossings, or escaped holes on the integer grid.
+/// Validate the quantized integer rings of one feature (`polygons[i]` holds the oriented
+/// exterior and hole rings of the feature's `i`-th polygon) and repair any self-intersections,
+/// exterior/hole crossings, escaped holes, rings touching along an edge or at a T-junction,
+/// and overlapping or edge-sharing polygons on the integer grid.
 ///
-/// Returns `(exterior, holes)` groups ready for MVT 2.1 command emission.
-pub(super) fn validate_and_repair_int_rings(rings: Vec<IntRing>) -> Vec<IntPolygon> {
-    if rings.is_empty() {
+/// Returns `(exterior, holes)` groups ready for MVT 2.1 command emission that decode to a
+/// valid OGC `Polygon` / `MultiPolygon`. Features that are already valid are returned
+/// untouched in input order.
+pub(super) fn validate_and_repair_feature(mut polygons: Vec<Vec<IntRing>>) -> Vec<IntPolygon> {
+    polygons.retain(|rings| !rings.is_empty());
+    if polygons.is_empty() {
         return Vec::new();
     }
 
-    match scan_rings_topology(&rings) {
-        ScanOutcome::Clean => assign_holes_to_exteriors(rings, false),
-        ScanOutcome::CrossRingTouchOnly => {
-            // Check whether every hole stays inside an exterior; if any hole snuck outside
-            // through a T-junction vertex, run full planar repair.
-            let (exteriors, holes): (Vec<_>, Vec<_>) =
-                rings.iter().partition(|ring| shoelace_2x_i128(ring) > 0);
-            if exteriors.is_empty() {
-                return Vec::new();
-            }
-            let ext_bboxes: Vec<_> = exteriors.iter().map(|e| ring_bbox(e)).collect();
-            let mut needs_repair = false;
-            for hole in &holes {
-                let h_bbox = ring_bbox(hole);
-                let fully_inside = exteriors.iter().enumerate().any(|(ei, ext)| {
-                    bbox_contains(ext_bboxes[ei], h_bbox) && hole_inside_exterior(hole, ext, true)
-                });
-                if !fully_inside {
-                    // Check if the hole is partially inside some exterior (escaped through a
-                    // T-junction) vs completely outside (safely dropped by assignment).
-                    let partially_inside = exteriors.iter().any(|ext| {
-                        hole.iter().any(|&p| {
-                            point_in_or_on_int_ring_2x(
-                                [i64::from(p[0]) * 2, i64::from(p[1]) * 2],
-                                ext,
-                            )
-                        })
-                    });
-                    if partially_inside {
-                        needs_repair = true;
-                        break;
-                    }
-                }
-            }
-            if !needs_repair {
-                return assign_holes_to_exteriors(rings, true);
-            }
-            finish_repaired(repair_int_rings(rings))
+    let outcome = {
+        let all: Vec<&[[i32; 2]]> = polygons.iter().flatten().map(Vec::as_slice).collect();
+        scan_rings_topology(&all)
+    };
+    let multi = polygons.len() > 1;
+    let mut rings: Vec<IntRing> = Vec::new();
+    if outcome == ScanOutcome::Clean {
+        // Fast path: holes stay with their own polygon's exterior(s).
+        let mut out = Vec::with_capacity(polygons.len());
+        let mut all_assigned = true;
+        for poly in polygons {
+            all_assigned &= assign_holes_to_exteriors(poly, &mut out);
         }
-        ScanOutcome::NeedsRepair => finish_repaired(repair_int_rings(rings)),
+        if all_assigned {
+            return out;
+        }
+        // A hole fitting none of its own polygon's exteriors was dropped; whatever it used to
+        // cut out of a sibling polygon is re-validated below.
+        for (ext, holes) in out {
+            rings.push(ext);
+            rings.extend(holes);
+        }
+    } else {
+        // Repair every polygon on its own first so that a polygon's negative-winding
+        // artefacts (e.g. the escaped part of a hole) cannot erase area of a sibling polygon,
+        // then union the per-polygon solid regions if they still touch or overlap each other.
+        for poly in polygons {
+            if multi && scan_rings_topology(&poly) == ScanOutcome::Clean {
+                rings.extend(poly);
+            } else {
+                rings.extend(repair_and_filter(poly));
+            }
+        }
     }
+    if multi && scan_rings_topology(&rings) != ScanOutcome::Clean {
+        rings = repair_and_filter(rings);
+    }
+    let mut out = Vec::new();
+    assign_holes_to_exteriors(rings, &mut out);
+    out
 }
 
-fn finish_repaired(repaired: Vec<IntRing>) -> Vec<IntPolygon> {
-    if repaired.is_empty() {
-        return Vec::new();
-    }
-    // Defensive post-check: if pathological non-convergent input still had a self-intersecting
-    // ring after MAX_SNAP_PASSES, drop only the offending ring rather than emitting invalid MVT.
-    let valid: Vec<Vec<[i32; 2]>> = match scan_rings_topology(&repaired) {
-        ScanOutcome::Clean | ScanOutcome::CrossRingTouchOnly => repaired,
+/// Planar repair followed by a defensive post-check: if pathological non-convergent input
+/// still has a crossing after `MAX_SNAP_PASSES`, drop only the offending rings rather than
+/// emitting invalid MVT.
+fn repair_and_filter(rings: Vec<IntRing>) -> Vec<IntRing> {
+    let repaired = repair_int_rings(rings);
+    match scan_rings_topology(&repaired) {
+        ScanOutcome::Clean | ScanOutcome::Suspect => repaired,
         ScanOutcome::NeedsRepair => repaired
             .into_iter()
-            .filter(|r| scan_rings_topology(std::slice::from_ref(r)) == ScanOutcome::Clean)
+            .filter(|r| scan_rings_topology(std::slice::from_ref(r)) != ScanOutcome::NeedsRepair)
             .collect(),
-    };
-    assign_holes_to_exteriors(valid, true)
+    }
 }

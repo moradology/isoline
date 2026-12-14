@@ -11,7 +11,7 @@
 
 #![cfg(feature = "mvt")]
 use isoline::mvt::{Layer, encode_tile};
-use isoline::{CellGrid, Limits, Polygon};
+use isoline::{CellGrid, Limits, NodeGrid, Polygon};
 
 fn read_varint(bytes: &[u8], pos: &mut usize) -> u64 {
     let mut val = 0u64;
@@ -64,6 +64,12 @@ fn encode_polys(polys: &[Vec<Vec<[f64; 2]>>], extent: u32, buffer: u32) -> Vec<u
     if !layer.push_polygons(None, &polys, []) {
         return Vec::new();
     }
+    single_feature_geometry(layer)
+}
+
+/// Encode a layer holding exactly one polygon feature and return that feature's raw geometry
+/// command stream.
+fn single_feature_geometry(layer: Layer) -> Vec<u32> {
     let tile = encode_tile(&[layer]).unwrap();
     let [(3, 2, layer_bytes)] = fields(&tile)[..] else {
         panic!("tile must hold exactly one layer");
@@ -106,7 +112,8 @@ fn unzigzag(n: u32) -> i32 {
     ((n >> 1) as i32) ^ -((n & 1) as i32)
 }
 
-/// Independent MVT 2.1 Polygon command decoder returning closed rings (`first == last`).
+/// Independent MVT 2.1 Polygon command decoder returning open rings (no repeated closing
+/// vertex), one per `ClosePath`.
 fn decode_mvt_polygon_rings(cmds: &[u32]) -> Vec<Vec<[i32; 2]>> {
     let mut rings = Vec::new();
     let mut cur: Vec<[i32; 2]> = Vec::new();
@@ -429,8 +436,11 @@ fn mvt_u_clip_handles_over_100k_vertex_ring_without_shredding() {
 #[test]
 fn mvt_u_clip_preserves_hole_whose_first_vertex_snaps_onto_arm_edge() {
     // U-shape clipped at y=0 into left arm [1..=3, 0..=7] and right arm [5..=7, 0..=7].
-    // The hole inside the left arm has its first vertex at x=2.8, which rounds to x=3 (on the
-    // arm's right vertical edge). Point-on-segment boundary matching must keep this hole.
+    // The hole inside the left arm has its first vertex at x=2.8, which rounds to x=3, so the
+    // quantized hole `[2..=3] x [3..=5]` shares the 1D edge `(3,3)-(3,5)` with the arm's right
+    // vertical edge. A hole sharing an edge with its shell is not a valid OGC polygon (#70), so
+    // the hole's area must be kept as a notch carved into the arm, not as a hole ring and not
+    // silently dropped.
     let poly = vec![
         vec![
             [1.0, -2.0],
@@ -458,10 +468,22 @@ fn mvt_u_clip_preserves_hole_whose_first_vertex_snaps_onto_arm_edge() {
         2,
         "expected 2 split exterior arms, got {rings:?}"
     );
+    assert!(
+        holes.is_empty(),
+        "edge-sharing hole must become a notch of its exterior, got {rings:?}"
+    );
+    let mut areas: Vec<i64> = exteriors.iter().map(|r| shoelace_2x_i64(r)).collect();
+    areas.sort_unstable();
     assert_eq!(
-        holes.len(),
-        1,
-        "edge-snapped hole must not be silently dropped, got {rings:?}"
+        areas,
+        [2 * (14 - 2), 2 * 14],
+        "edge-snapped hole area must not be silently dropped, got {rings:?}"
+    );
+    assert!(
+        exteriors
+            .iter()
+            .any(|r| r.contains(&[2, 3]) && r.contains(&[2, 5])),
+        "left arm must carry the notch, got {rings:?}"
     );
 }
 
@@ -549,4 +571,579 @@ fn mvt_quantization_hole_stays_inside_exterior_49() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// #70: independent OGC Simple Features validity oracle for decoded integer rings
+// ---------------------------------------------------------------------------
+
+fn orient_i64(a: [i32; 2], b: [i32; 2], c: [i32; 2]) -> i64 {
+    (i64::from(b[0]) - i64::from(a[0])) * (i64::from(c[1]) - i64::from(a[1]))
+        - (i64::from(b[1]) - i64::from(a[1])) * (i64::from(c[0]) - i64::from(a[0]))
+}
+
+/// `p` lies on the closed segment `a-b`.
+fn on_closed_segment(p: [i32; 2], a: [i32; 2], b: [i32; 2]) -> bool {
+    orient_i64(a, b, p) == 0
+        && p[0] >= a[0].min(b[0])
+        && p[0] <= a[0].max(b[0])
+        && p[1] >= a[1].min(b[1])
+        && p[1] <= a[1].max(b[1])
+}
+
+/// Segments `a-b` and `c-d` properly cross in their interiors.
+fn segments_cross(a: [i32; 2], b: [i32; 2], c: [i32; 2], d: [i32; 2]) -> bool {
+    let (o1, o2) = (orient_i64(a, b, c).signum(), orient_i64(a, b, d).signum());
+    let (o3, o4) = (orient_i64(c, d, a).signum(), orient_i64(c, d, b).signum());
+    o1 * o2 < 0 && o3 * o4 < 0
+}
+
+/// Segments `a-b` and `c-d` are collinear and share a 1D piece of positive length.
+fn segments_overlap_1d(a: [i32; 2], b: [i32; 2], c: [i32; 2], d: [i32; 2]) -> bool {
+    if orient_i64(a, b, c) != 0 || orient_i64(a, b, d) != 0 {
+        return false;
+    }
+    let axis = usize::from(a[0] == b[0]);
+    a[axis].min(b[axis]).max(c[axis].min(d[axis])) < a[axis].max(b[axis]).min(c[axis].max(d[axis]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Outside,
+    Boundary,
+    Inside,
+}
+
+/// Exact location of the doubled-coordinate point `pt2 = 2 * p` relative to an open ring.
+fn locate_2x(pt2: [i64; 2], ring: &[[i32; 2]]) -> Side {
+    let n = ring.len();
+    let mut inside = false;
+    for i in 0..n {
+        let a = [i64::from(ring[i][0]) * 2, i64::from(ring[i][1]) * 2];
+        let b = [
+            i64::from(ring[(i + 1) % n][0]) * 2,
+            i64::from(ring[(i + 1) % n][1]) * 2,
+        ];
+        let cross = (b[0] - a[0]) * (pt2[1] - a[1]) - (b[1] - a[1]) * (pt2[0] - a[0]);
+        if cross == 0
+            && pt2[0] >= a[0].min(b[0])
+            && pt2[0] <= a[0].max(b[0])
+            && pt2[1] >= a[1].min(b[1])
+            && pt2[1] <= a[1].max(b[1])
+        {
+            return Side::Boundary;
+        }
+        if (a[1] > pt2[1]) != (b[1] > pt2[1]) {
+            // Sign of `x_at(pt.y) - pt.x`, scaled by `(b.y - a.y)`.
+            let lhs = (b[0] - a[0]) * (pt2[1] - a[1]) - (pt2[0] - a[0]) * (b[1] - a[1]);
+            if (lhs > 0) == (b[1] > a[1]) {
+                inside = !inside;
+            }
+        }
+    }
+    if inside { Side::Inside } else { Side::Outside }
+}
+
+fn edges_of(ring: &[[i32; 2]]) -> impl Iterator<Item = ([i32; 2], [i32; 2])> + '_ {
+    (0..ring.len()).map(move |i| (ring[i], ring[(i + 1) % ring.len()]))
+}
+
+fn edge_midpoints_2x(ring: &[[i32; 2]]) -> impl Iterator<Item = [i64; 2]> + '_ {
+    edges_of(ring).map(|(a, b)| {
+        [
+            i64::from(a[0]) + i64::from(b[0]),
+            i64::from(a[1]) + i64::from(b[1]),
+        ]
+    })
+}
+
+/// Check that decoded MVT polygon rings (open, exterior followed by its holes) form a valid
+/// OGC `Polygon` / `MultiPolygon`, i.e. what `shapely.is_valid` accepts:
+///
+/// - every ring is simple (no repeated vertex, no self-touch, no self-crossing, no spike),
+/// - no two rings cross or share a 1D collinear piece (they may touch at isolated points),
+/// - every hole lies inside its exterior and outside its sibling holes,
+/// - no polygon lies inside the solid area of another polygon, and
+/// - every polygon's interior is connected (rings touching at points never form a cycle).
+fn mvt_validity_error(rings: &[Vec<[i32; 2]>]) -> Option<String> {
+    let rings: Vec<&[[i32; 2]]> = rings.iter().map(Vec::as_slice).collect();
+
+    for (ri, ring) in rings.iter().enumerate() {
+        let n = ring.len();
+        if n < 3 || shoelace_2x_i64(ring) == 0 {
+            return Some(format!("ring {ri} is degenerate: {ring:?}"));
+        }
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            if orient_i64(ring[(i + n - 1) % n], a, b) == 0 {
+                return Some(format!(
+                    "ring {ri} has a spike or collinear vertex at {a:?}"
+                ));
+            }
+            for j in (i + 1)..n {
+                if ring[j] == a {
+                    return Some(format!("ring {ri} repeats vertex {a:?}"));
+                }
+                let (c, d) = (ring[j], ring[(j + 1) % n]);
+                let adjacent = j == i + 1 || (i == 0 && j == n - 1);
+                if segments_cross(a, b, c, d)
+                    || segments_overlap_1d(a, b, c, d)
+                    || (!adjacent
+                        && (on_closed_segment(c, a, b)
+                            || on_closed_segment(d, a, b)
+                            || on_closed_segment(a, c, d)
+                            || on_closed_segment(b, c, d)))
+                {
+                    return Some(format!(
+                        "ring {ri} self-intersects at edges {a:?}-{b:?} / {c:?}-{d:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    for (ri, r1) in rings.iter().enumerate() {
+        for (rj, r2) in rings.iter().enumerate().skip(ri + 1) {
+            for (a, b) in edges_of(r1) {
+                for (c, d) in edges_of(r2) {
+                    if segments_cross(a, b, c, d) {
+                        return Some(format!(
+                            "rings {ri} and {rj} cross at {a:?}-{b:?} / {c:?}-{d:?}"
+                        ));
+                    }
+                    if segments_overlap_1d(a, b, c, d) {
+                        return Some(format!(
+                            "rings {ri} and {rj} share a 1D edge along {a:?}-{b:?} / {c:?}-{d:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Group into polygons: a CW (`area > 0`) ring starts a polygon, CCW rings are its holes.
+    let mut polys: Vec<Vec<&[[i32; 2]]>> = Vec::new();
+    for ring in &rings {
+        if shoelace_2x_i64(ring) > 0 {
+            polys.push(vec![ring]);
+        } else {
+            match polys.last_mut() {
+                Some(poly) => poly.push(ring),
+                None => return Some("hole ring precedes every exterior".to_string()),
+            }
+        }
+    }
+
+    let vertex_2x = |p: [i32; 2]| [i64::from(p[0]) * 2, i64::from(p[1]) * 2];
+    for (pi, poly) in polys.iter().enumerate() {
+        let (ext, holes) = (poly[0], &poly[1..]);
+        for (hi, hole) in holes.iter().enumerate() {
+            let escaped = hole
+                .iter()
+                .map(|&p| vertex_2x(p))
+                .chain(edge_midpoints_2x(hole))
+                .any(|p| locate_2x(p, ext) == Side::Outside);
+            if escaped || edge_midpoints_2x(hole).all(|p| locate_2x(p, ext) != Side::Inside) {
+                return Some(format!("polygon {pi} hole {hi} is not inside its exterior"));
+            }
+            for (hj, other) in holes.iter().enumerate() {
+                if hi != hj && edge_midpoints_2x(hole).any(|p| locate_2x(p, other) == Side::Inside)
+                {
+                    return Some(format!("polygon {pi} holes {hi} and {hj} are nested"));
+                }
+            }
+        }
+        for (qi, other) in polys.iter().enumerate() {
+            if pi == qi {
+                continue;
+            }
+            let in_solid = |p: [i64; 2]| {
+                locate_2x(p, other[0]) == Side::Inside
+                    && other[1..].iter().all(|h| locate_2x(p, h) == Side::Outside)
+            };
+            if edge_midpoints_2x(ext).any(in_solid) {
+                return Some(format!(
+                    "polygon {pi} overlaps the solid area of polygon {qi}"
+                ));
+            }
+        }
+
+        // Interior connectivity: in the bipartite graph of rings and the points where two or
+        // more rings of the polygon touch, any cycle disconnects the polygon's interior.
+        let mut touch_points: Vec<[i32; 2]> = Vec::new();
+        for (ri, r1) in poly.iter().enumerate() {
+            for (rj, r2) in poly.iter().enumerate() {
+                if ri != rj {
+                    for &v in r1.iter() {
+                        if edges_of(r2).any(|(a, b)| on_closed_segment(v, a, b)) {
+                            touch_points.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        touch_points.sort_unstable();
+        touch_points.dedup();
+        let mut parent: Vec<usize> = (0..poly.len() + touch_points.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for (ti, &p) in touch_points.iter().enumerate() {
+            for (ri, ring) in poly.iter().enumerate() {
+                if edges_of(ring).any(|(a, b)| on_closed_segment(p, a, b)) {
+                    let (x, y) = (find(&mut parent, ri), find(&mut parent, poly.len() + ti));
+                    if x == y {
+                        return Some(format!(
+                            "polygon {pi} interior is disconnected by rings touching at {p:?}"
+                        ));
+                    }
+                    parent[x] = y;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn assert_valid_mvt_feature(rings: &[Vec<[i32; 2]>], ctx: &str) {
+    if let Some(err) = mvt_validity_error(rings) {
+        panic!("{ctx}: invalid MVT polygon feature: {err}\nrings: {rings:?}");
+    }
+}
+
+/// Net `2 * area` of a decoded feature (holes subtract).
+fn net_area_2x(rings: &[Vec<[i32; 2]>]) -> i64 {
+    rings.iter().map(|r| shoelace_2x_i64(r)).sum()
+}
+
+fn count_exteriors_holes(rings: &[Vec<[i32; 2]>]) -> (usize, usize) {
+    let ext = rings.iter().filter(|r| shoelace_2x_i64(r) > 0).count();
+    (ext, rings.len() - ext)
+}
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<[f64; 2]> {
+    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+}
+
+/// The validity oracle itself must reject every invalid shape class #70 is about.
+#[test]
+fn mvt_validity_oracle_rejects_known_invalid_shapes_70() {
+    let ring = |pts: &[[i32; 2]]| pts.to_vec();
+    let shell = ring(&[[0, 0], [8, 0], [8, 8], [0, 8]]);
+    // The issue's exact decoded output: hole edge collinear with the exterior edge.
+    let issue = [
+        ring(&[[0, 0], [4, 0], [6, 3], [2, 3], [0, 1]]),
+        ring(&[[3, 3], [5, 3], [4, 1]]),
+    ];
+    assert!(
+        mvt_validity_error(&issue)
+            .unwrap()
+            .contains("share a 1D edge")
+    );
+    // Two holes sharing an edge.
+    let holes_share = [
+        shell.clone(),
+        ring(&[[2, 2], [2, 5], [4, 5], [4, 2]]),
+        ring(&[[4, 2], [4, 5], [6, 5], [6, 2]]),
+    ];
+    assert!(
+        mvt_validity_error(&holes_share)
+            .unwrap()
+            .contains("share a 1D edge")
+    );
+    // Two polygons sharing an edge, and two overlapping polygons.
+    let parts_share = [shell.clone(), ring(&[[8, 2], [12, 2], [12, 6], [8, 6]])];
+    assert!(
+        mvt_validity_error(&parts_share)
+            .unwrap()
+            .contains("share a 1D edge")
+    );
+    let nested = [shell.clone(), ring(&[[2, 2], [4, 2], [4, 4], [2, 4]])];
+    assert!(
+        mvt_validity_error(&nested)
+            .unwrap()
+            .contains("overlaps the solid area")
+    );
+    let crossing = [shell.clone(), ring(&[[6, 2], [12, 2], [12, 6], [6, 6]])];
+    assert!(mvt_validity_error(&crossing).unwrap().contains("cross"));
+    // A hole touching its exterior at two points disconnects the interior.
+    let disconnected = [shell.clone(), ring(&[[0, 4], [4, 8], [8, 4], [4, 1]])];
+    assert!(
+        mvt_validity_error(&disconnected)
+            .unwrap()
+            .contains("disconnected")
+    );
+    // A hole outside its exterior, and a self-touching (bow-tie) ring.
+    let outside = [shell.clone(), ring(&[[10, 2], [10, 4], [12, 4], [12, 2]])];
+    assert!(mvt_validity_error(&outside).unwrap().contains("not inside"));
+    let bowtie = [ring(&[[0, 0], [4, 4], [8, 0], [8, 8], [4, 4], [0, 8]])];
+    assert!(mvt_validity_error(&bowtie).unwrap().contains("ring 0"));
+    // Valid: hole touching the exterior at one point, island inside a hole, parts touching
+    // at a point.
+    let valid = [
+        shell.clone(),
+        ring(&[[0, 4], [2, 6], [6, 6], [6, 2], [2, 2]]),
+        ring(&[[3, 3], [5, 3], [5, 5], [3, 5]]),
+        ring(&[[8, 8], [12, 8], [12, 12], [8, 12]]),
+    ];
+    assert_eq!(mvt_validity_error(&valid), None);
+}
+
+/// Exact minimal reproducer of #70: quantization moves the hole edge `y = 2.6` onto `y = 3`,
+/// collinear with the exterior edge `(6, 3)-(2, 3)`. The hole must be carved out of the
+/// exterior as a notch instead of being emitted as an edge-sharing hole ring.
+#[test]
+fn mvt_quantized_hole_sharing_edge_with_exterior_is_repaired_70() {
+    let exterior = vec![[0.0, 0.0], [4.0, 0.0], [6.0, 3.0], [2.0, 3.0], [0.0, 1.0]];
+    let hole = vec![[3.0, 2.6], [5.0, 2.6], [4.0, 1.0]];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[vec![exterior, hole]], 8, 0));
+    assert_valid_mvt_feature(&rings, "minimal #70 reproducer");
+    // Exterior `2 * area` is 26, the quantized hole `(3,3) (5,3) (4,1)` removes 4.
+    assert_eq!(net_area_2x(&rings), 26 - 4, "got {rings:?}");
+    assert_eq!(count_exteriors_holes(&rings), (1, 0), "got {rings:?}");
+    let ext = &rings[0];
+    for v in [
+        [0, 0],
+        [4, 0],
+        [6, 3],
+        [5, 3],
+        [4, 1],
+        [3, 3],
+        [2, 3],
+        [0, 1],
+    ] {
+        assert!(
+            ext.contains(&v),
+            "notched exterior must keep {v:?}, got {ext:?}"
+        );
+    }
+    assert_eq!(ext.len(), 8, "got {ext:?}");
+}
+
+/// End-to-end reproducer of #70: `NodeGrid::isobands` -> `push_polygons_in_bbox`.
+#[test]
+fn mvt_isobands_3x4_grid_reproducer_is_valid_70() {
+    #[rustfmt::skip]
+    let values = [
+        -0.8, -0.2, 0.8,
+         0.7, -1.1, 0.9,
+        -1.6,  1.5, 2.3,
+         0.1,  1.4, -1.5,
+    ];
+    let bbox = [0.0, 0.0, 2.0, 3.0];
+    let grid = NodeGrid::vertices(bbox, 3, 4, &values[..]).unwrap();
+    for extent in [8, 16, 64, 4096] {
+        let bands = grid.isobands(&[-0.7, -0.3]).unwrap();
+        assert_eq!(bands.len(), 1);
+        let mut layer = Layer::with_extent("b", extent, 0).unwrap();
+        assert!(layer.push_polygons_in_bbox(None, &bands[0].polygons, bbox, []));
+        let rings = decode_mvt_polygon_rings(&single_feature_geometry(layer));
+        assert_valid_mvt_feature(&rings, &format!("3x4 grid at extent {extent}"));
+        assert!(net_area_2x(&rings) > 0);
+    }
+}
+
+/// Two holes whose quantized rings share a 1D edge (fully or partially) disconnect the
+/// polygon's boundary structure in OGC terms and must be merged into one hole.
+#[test]
+fn mvt_quantized_holes_sharing_edge_are_merged_70() {
+    let exterior = rect(0.0, 0.0, 8.0, 8.0);
+    // Right hole's left side `x = 4.3` rounds onto the left hole's right side `x = 4`.
+    for (right_hole, what) in [
+        (rect(4.3, 2.0, 6.0, 5.0), "full shared edge"),
+        (rect(4.3, 3.0, 6.0, 6.0), "partially shared edge"),
+        (rect(4.3, 1.0, 6.0, 7.0), "shared edge with T-junctions"),
+    ] {
+        let area_right = (right_hole[2][1] - right_hole[0][1]) as i64 * 2;
+        let poly = vec![exterior.clone(), rect(2.0, 2.0, 4.0, 5.0), right_hole];
+        let rings = decode_mvt_polygon_rings(&encode_polys(&[poly], 8, 0));
+        assert_valid_mvt_feature(&rings, what);
+        assert_eq!(
+            count_exteriors_holes(&rings),
+            (1, 1),
+            "{what}: got {rings:?}"
+        );
+        assert_eq!(
+            net_area_2x(&rings),
+            2 * (64 - 6 - area_right),
+            "{what}: got {rings:?}"
+        );
+    }
+
+    // Holes that only touch at a single shared vertex are valid and must stay separate.
+    let poly = vec![exterior, rect(2.0, 2.0, 4.0, 4.0), rect(4.3, 4.0, 6.0, 6.0)];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[poly], 8, 0));
+    assert_valid_mvt_feature(&rings, "corner-touching holes");
+    assert_eq!(count_exteriors_holes(&rings), (1, 2), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 2 * (64 - 4 - 4));
+}
+
+/// A hole touching its exterior at two separate points (or two holes chained between
+/// exterior touches) disconnects the interior; the polygon must be split into valid parts.
+#[test]
+fn mvt_quantized_hole_touching_exterior_twice_splits_polygon_70() {
+    // Diamond hole whose left/right tips `x = 0.4` / `x = 7.6` round onto the exterior sides.
+    let poly = vec![
+        rect(0.0, 0.0, 8.0, 8.0),
+        vec![[0.4, 4.0], [4.0, 6.0], [7.6, 4.0], [4.0, 2.0]],
+    ];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[poly], 8, 0));
+    assert_valid_mvt_feature(&rings, "hole touching exterior twice");
+    assert_eq!(count_exteriors_holes(&rings), (2, 0), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 2 * (64 - 16), "got {rings:?}");
+
+    // A single T-junction touch keeps the polygon and its hole intact.
+    let poly = vec![
+        rect(0.0, 0.0, 8.0, 8.0),
+        vec![[0.4, 4.0], [4.0, 6.0], [6.0, 4.0], [4.0, 2.0]],
+    ];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[poly], 8, 0));
+    assert_valid_mvt_feature(&rings, "hole touching exterior once");
+    assert_eq!(count_exteriors_holes(&rings), (1, 1), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 2 * (64 - 12), "got {rings:?}");
+}
+
+/// Polygons of one `MultiPolygon` feature that share a 1D edge or overlap after quantization
+/// must be merged across the whole feature.
+#[test]
+fn mvt_multipolygon_parts_sharing_edge_or_overlapping_are_merged_70() {
+    // Disjoint in world space (`x <= 4.3` vs `x >= 4.4`), both sides round to `x = 4`.
+    let a = vec![rect(0.0, 0.0, 4.3, 4.0)];
+    let b = vec![rect(4.4, 1.0, 7.0, 3.0)];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[a.clone(), b], 8, 0));
+    assert_valid_mvt_feature(&rings, "parts sharing an edge");
+    assert_eq!(count_exteriors_holes(&rings), (1, 0), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 2 * (16 + 6), "got {rings:?}");
+
+    // Disjoint in world space, but vertex `(3.4, 1.6)` rounds to `(3, 2)` strictly inside the
+    // slanted polygon (its edge `(1,1)-(11,5)` passes `y = 1.8` at `x = 3`).
+    let slanted = vec![vec![[1.0, 1.0], [11.0, 5.0], [11.0, 11.0], [1.0, 11.0]]];
+    let poking = vec![vec![[3.4, 1.6], [5.0, 0.0], [3.0, 0.0]]];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[slanted, poking], 16, 0));
+    assert_valid_mvt_feature(&rings, "parts overlapping after quantization");
+    // Snap-rounding puts the crossing at `(3, 2)`: the slanted part loses the sliver
+    // `(1,1) (3,2) (11,5)` (`2 * area = 2`) and the parts meet at that single vertex.
+    assert_eq!(count_exteriors_holes(&rings), (2, 0), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 160 - 2 + 4, "got {rings:?}");
+
+    // Overlapping and nested parts are unioned.
+    let rings = decode_mvt_polygon_rings(&encode_polys(
+        &[a.clone(), vec![rect(2.0, 2.0, 6.0, 6.0)]],
+        8,
+        0,
+    ));
+    assert_valid_mvt_feature(&rings, "overlapping parts");
+    assert_eq!(count_exteriors_holes(&rings), (1, 0), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 2 * (16 + 16 - 4), "got {rings:?}");
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[a, vec![rect(1.0, 1.0, 3.0, 3.0)]], 8, 0));
+    assert_valid_mvt_feature(&rings, "nested parts");
+    assert_eq!(count_exteriors_holes(&rings), (1, 0), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 2 * 16, "got {rings:?}");
+
+    // An island polygon filling another polygon's hole up to a shared edge: the hole shrinks
+    // to what the island leaves open.
+    let donut = vec![rect(0.0, 0.0, 8.0, 8.0), rect(2.0, 2.0, 6.0, 6.0)];
+    let island = vec![rect(2.3, 3.0, 4.0, 5.0)];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[donut.clone(), island], 8, 0));
+    assert_valid_mvt_feature(&rings, "island sharing an edge with the enclosing hole");
+    assert_eq!(count_exteriors_holes(&rings), (1, 1), "got {rings:?}");
+    assert_eq!(net_area_2x(&rings), 2 * (64 - 16 + 4), "got {rings:?}");
+}
+
+/// Clean features (no touching rings, no overlapping parts) must pass through untouched:
+/// same rings, same order, same start vertices, same winding.
+#[test]
+fn mvt_clean_multipolygon_with_island_in_hole_is_preserved_exactly_70() {
+    let donut = vec![rect(0.0, 0.0, 8.0, 8.0), rect(1.0, 1.0, 7.0, 7.0)];
+    let island = vec![rect(2.0, 2.0, 6.0, 6.0), rect(3.0, 3.0, 5.0, 5.0)];
+    let far = vec![rect(10.0, 10.0, 12.0, 12.0)];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[donut, island, far], 16, 0));
+    assert_valid_mvt_feature(&rings, "clean nested multipolygon");
+    let ring = |pts: [[i32; 2]; 4]| pts.to_vec();
+    assert_eq!(
+        rings,
+        [
+            ring([[0, 0], [8, 0], [8, 8], [0, 8]]),
+            ring([[1, 7], [7, 7], [7, 1], [1, 1]]),
+            ring([[2, 2], [6, 2], [6, 6], [2, 6]]),
+            ring([[3, 5], [5, 5], [5, 3], [3, 3]]),
+            ring([[10, 10], [12, 10], [12, 12], [10, 12]]),
+        ]
+    );
+}
+
+/// Deterministic multi-grid sweep: every isoband feature of 480 seeded random grids encoded at
+/// coarse extents must decode to a valid OGC `MultiPolygon`, and bands must tile the tile.
+#[test]
+fn mvt_isobands_multi_grid_sweep_emits_only_valid_features_70() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut features = 0usize;
+    let mut failures = Vec::new();
+    for case in 0..480 {
+        let w = 3 + next(7) as usize;
+        let h = 3 + next(7) as usize;
+        let values: Vec<f64> = (0..w * h)
+            .map(|_| (next(51) as f64 - 25.0) / 10.0)
+            .collect();
+        // Breaks span the whole value range so the bands tile the grid exactly.
+        let mut breaks = vec![-3.0, 3.0];
+        for _ in 0..1 + next(3) {
+            breaks.push((next(41) as f64 - 20.0) / 10.0);
+        }
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        let bbox = [0.0, 0.0, (w - 1) as f64, (h - 1) as f64];
+        let grid = NodeGrid::vertices(bbox, w, h, &values[..]).unwrap();
+        let bands = grid.isobands(&breaks).unwrap();
+        for extent in [8u32, 16] {
+            let mut total_area_2x = 0i64;
+            for (bi, band) in bands.iter().enumerate() {
+                let mut layer = Layer::with_extent("b", extent, 0).unwrap();
+                if !layer.push_polygons_in_bbox(None, &band.polygons, bbox, []) {
+                    continue;
+                }
+                let rings = decode_mvt_polygon_rings(&single_feature_geometry(layer));
+                features += 1;
+                total_area_2x += net_area_2x(&rings);
+                if let Some(err) = mvt_validity_error(&rings) {
+                    failures.push(format!(
+                        "case {case} ({w}x{h}) extent {extent} band {bi}: {err}\n  {rings:?}"
+                    ));
+                }
+                for ring in &rings {
+                    for &[x, y] in ring {
+                        assert!(
+                            (0..=extent as i32).contains(&x) && (0..=extent as i32).contains(&y),
+                            "case {case}: vertex ({x}, {y}) outside extent {extent}"
+                        );
+                    }
+                }
+            }
+            if total_area_2x != 2 * i64::from(extent) * i64::from(extent) {
+                failures.push(format!(
+                    "case {case} ({w}x{h}) extent {extent}: bands cover 2*area {total_area_2x}"
+                ));
+            }
+        }
+    }
+    assert!(
+        features > 1500,
+        "sweep must exercise many features, got {features}"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {features} features invalid:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
