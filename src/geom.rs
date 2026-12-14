@@ -161,12 +161,8 @@ pub fn orient_ring_y_up(ring: &mut [[f64; 2]], is_exterior: bool) {
     } else {
         ring.len()
     };
-    let area2 = shoelace_2x_f64(&ring[..open_len]);
-    let flip = if is_exterior {
-        area2 < 0.0
-    } else {
-        area2 > 0.0
-    };
+    let sign = shoelace_sign_f64(&ring[..open_len]);
+    let flip = if is_exterior { sign < 0 } else { sign > 0 };
     if flip {
         ring.reverse();
     }
@@ -194,26 +190,92 @@ impl ClipEdge {
     #[inline]
     fn intersect(self, a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
         match self {
-            Self::Left(x) | Self::Right(x) => {
-                let dx = b[0] - a[0];
-                let t = if dx.abs() <= 1e-30 {
-                    0.5
-                } else {
-                    ((x - a[0]) / dx).clamp(0.0, 1.0)
-                };
-                [x, a[1] + t * (b[1] - a[1])]
-            }
-            Self::Top(y) | Self::Bottom(y) => {
-                let dy = b[1] - a[1];
-                let t = if dy.abs() <= 1e-30 {
-                    0.5
-                } else {
-                    ((y - a[1]) / dy).clamp(0.0, 1.0)
-                };
-                [a[0] + t * (b[0] - a[0]), y]
-            }
+            Self::Left(x) | Self::Right(x) => [x, intersect_axis(a[0], a[1], b[0], b[1], x)],
+            Self::Top(y) | Self::Bottom(y) => [intersect_axis(a[1], a[0], b[1], b[0], y), y],
         }
     }
+}
+
+/// Error-free transformation: `a + b == s + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+/// Error-free transformation: `a * b == p + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    (p, a.mul_add(b, -p))
+}
+
+/// Double-double addition `(a.0 + a.1) + (b.0 + b.1)`.
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s, e) = two_sum(a.0, b.0);
+    let (t, f) = two_sum(a.1, b.1);
+    let (s, e) = two_sum(s, e + t);
+    two_sum(s, e + f)
+}
+
+/// Exact power-of-two scaling factor (and its exact inverse) that keeps a coordinate group's
+/// magnitude within `[~2e-143, ~4.3e127]` so pairwise products never overflow or underflow.
+#[inline]
+fn axis_scale(max_abs: f64) -> (f64, f64) {
+    const SCALE_UP: f64 = f64::from_bits((1023u64 + 600) << 52);
+    const SCALE_DOWN: f64 = f64::from_bits((1023u64 - 600) << 52);
+    if max_abs > 1e100 {
+        (SCALE_DOWN, SCALE_UP)
+    } else if max_abs > 0.0 && max_abs < 1e-100 {
+        (SCALE_UP, SCALE_DOWN)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// Intersect the segment `(ax, ay) -> (bx, by)` with the line `X = x`, returning `y(x)`.
+///
+/// Evaluates `((ay * bx - by * ax) + x * (by - ay)) / (bx - ax)` using exact power-of-two
+/// scaling and double-double arithmetic so long-span segments (`|coord| >= 1e16` up to `f64::MAX`)
+/// and sub-`1e-30` boundary crossings neither cancel nor overflow/underflow.
+#[inline]
+pub(crate) fn intersect_axis(ax: f64, ay: f64, bx: f64, by: f64, x: f64) -> f64 {
+    if ax == x {
+        return ay;
+    }
+    if bx == x {
+        return by;
+    }
+    if ay == by {
+        return ay;
+    }
+    if ax == bx {
+        return 0.5 * ay + 0.5 * by;
+    }
+
+    let (sx, _) = axis_scale(ax.abs().max(bx.abs()).max(x.abs()));
+    let (sy, inv_sy) = axis_scale(ay.abs().max(by.abs()));
+
+    let ax_s = ax * sx;
+    let bx_s = bx * sx;
+    let x_s = x * sx;
+    let ay_s = ay * sy;
+    let by_s = by * sy;
+
+    let d1 = dd_add(two_prod(ay_s, bx_s), two_prod(-by_s, ax_s));
+    let d2 = dd_add(two_prod(x_s, by_s), two_prod(-x_s, ay_s));
+    let num = dd_add(d1, d2);
+    let den = two_sum(bx_s, -ax_s);
+
+    let q1 = num.0 / den.0;
+    let p = two_prod(q1, den.0);
+    let r = dd_add(num, (-p.0, -p.1));
+    let r = dd_add(r, (-q1 * den.1, 0.0));
+    let y = (q1 + (r.0 + r.1) / den.0) * inv_sy;
+
+    y.clamp(ay.min(by), ay.max(by))
 }
 
 /// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`.
@@ -353,5 +415,40 @@ mod tests {
         assert!(outside.is_empty());
 
         assert_eq!(shoelace_2x_i64(&[[0, 0], [4, 0], [4, 4], [0, 4]]), 32);
+    }
+
+    #[test]
+    fn orient_and_clip_ring_handle_extreme_scales_and_cancellation() {
+        // Extreme scales: orient_ring_y_up must agree with shoelace_sign_f64 at 1e-200 and 1e200.
+        for scale in [1e-200_f64, 1e200_f64] {
+            let mut cw = [[0.0, 0.0], [0.0, scale], [scale, 0.0], [0.0, 0.0]];
+            orient_ring_y_up(&mut cw, true);
+            assert_eq!(shoelace_sign_f64(&cw), 1, "scale={scale:e}");
+        }
+
+        // Long-span cancellation: diagonal y = x across [-1e20, 1e20] clipped to [-64, 4160].
+        let diag = [[-1e20, -1e20], [1e20, -1e20], [1e20, 1e20]];
+        let clipped = sutherland_hodgman_clip_ring(&diag, -64.0, -64.0, 4160.0, 4160.0);
+        assert!(clipped.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+        assert!(
+            clipped
+                .iter()
+                .any(|p| (p[0] - 4160.0).abs() < 1e-6 && (p[1] - 4160.0).abs() < 1e-6),
+            "expected (4160, 4160) on diagonal, got {clipped:?}"
+        );
+
+        // Overflow-free clipping at ±1e308 (no NaN vertices).
+        let huge = [[-1e308, -1e308], [1e308, -1e308], [1e308, 1e308]];
+        let clipped_huge = sutherland_hodgman_clip_ring(&huge, -10.0, -10.0, 10.0, 10.0);
+        assert!(!clipped_huge.is_empty());
+        assert!(
+            clipped_huge
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+        );
+
+        // Sub-1e-30 crossing must not snap to t = 0.5.
+        let y = intersect_axis(-1e-35, 100.0, 9e-35, 3100.0, 0.0);
+        assert!((y - 400.0).abs() < 1e-9, "got {y}");
     }
 }
