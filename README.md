@@ -15,6 +15,7 @@ A 5×5 DEM (borrowed `&[f32]`) covering a real Web Mercator bbox becomes a two-l
 
 ```rust
 use isoline::NodeGrid;
+# #[cfg(feature = "mvt")]
 use isoline::mvt::{Layer, Value, encode_tile};
 
 // Elevation (m) sampled on a lattice whose outer nodes lie on the bbox edges.
@@ -35,6 +36,8 @@ let lines = grid.contours(&levels)?;
 let bands = grid.isobands(&levels)?;
 assert!(!lines.is_empty() && !bands.is_empty());
 
+# #[cfg(feature = "mvt")]
+# {
 let mut line_layer = Layer::new("contours")?;
 let mut world = line_layer.in_world(grid.bbox())?;
 for c in &lines {
@@ -49,6 +52,7 @@ for b in &bands {
 
 let tile: Vec<u8> = encode_tile(&[line_layer, band_layer])?;
 assert!(!tile.is_empty());
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
