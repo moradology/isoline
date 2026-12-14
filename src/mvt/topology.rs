@@ -2,18 +2,23 @@
 //!
 //! Quantizing floating-point polygon coordinates onto the integer MVT grid can introduce:
 //! - self-intersections within a single ring (issue #34),
-//! - hole vertices that round outside their exterior ring and cross it (issue #49), or
-//! - overlapping holes / escaped degenerate holes.
+//! - hole vertices that round outside their exterior ring and cross it (issue #49),
+//! - overlapping holes / escaped degenerate holes, or
+//! - rings of one feature that touch along a 1D edge or at a T-junction, or polygons of a
+//!   `MultiPolygon` that overlap (issue #70).
 //!
-//! Valid polygons with no edge crossings pass an exact `O(n log n)` sweep-line check and
-//! are preserved untouched. When quantization introduces crossings or self-intersections,
-//! iterative exact `i128` snap-rounding subdivides crossing edges onto the integer grid,
-//! builds the resulting planar subdivision, computes exact face winding numbers, and
-//! extracts the simple MVT 2.1 boundary rings of the positive-winding (`w > 0`) solid
-//! region.
+//! Validation runs once per feature over the rings of all of its polygons. Features whose
+//! rings neither cross nor touch (other than at shared vertices) and whose face winding numbers
+//! stay within `{0, 1}` pass an exact `O(n log n)` sweep-line check and are preserved
+//! untouched. Otherwise iterative exact `i128` snap-rounding subdivides crossing and touching
+//! edges onto the integer grid, builds the resulting planar subdivision, computes exact face
+//! winding numbers, and extracts the simple MVT 2.1 boundary rings of the positive-winding
+//! (`w > 0`) solid region, so that the decoded feature is a valid OGC `Polygon` /
+//! `MultiPolygon`.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::ops::Bound::{Excluded, Included};
 
 use crate::geom::shoelace_2x_i128;
 
@@ -175,6 +180,9 @@ struct SweepSeg {
     p: [i32; 2],
     q: [i32; 2],
     ring_idx: usize,
+    /// Winding change when crossing the segment towards larger `y`: `+1` if the ring
+    /// traverses it `p -> q`, `-1` if `q -> p`.
+    dir: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -373,10 +381,16 @@ fn seg_y_cmp_at_x(seg: SweepSeg, sweep_x: i32, y: i32) -> Ordering {
     lhs.cmp(&rhs)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ScanOutcome {
+    /// No crossings, no touches other than shared vertices, and every face has winding number
+    /// `0` or `1`: exteriors are not nested inside solid area and every hole lies in solid area.
     Clean,
-    CrossRingTouchOnly,
+    /// Every ring is simple and no two rings properly cross, but two rings touch at a
+    /// T-junction or along a collinear 1D overlap, or some face has a winding number outside
+    /// `{0, 1}` (overlapping polygons, a hole outside any exterior, or nested holes).
+    Suspect,
+    /// A ring self-intersects or self-touches, or two rings properly cross.
     NeedsRepair,
 }
 
@@ -394,8 +408,8 @@ struct SweepEvent {
     seg_id: usize,
 }
 
-fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
-    let total_edges: usize = rings.iter().map(Vec::len).sum();
+fn scan_rings_topology<R: AsRef<[[i32; 2]]>>(rings: &[R]) -> ScanOutcome {
+    let total_edges: usize = rings.iter().map(|r| r.as_ref().len()).sum();
     if total_edges < 3 {
         return ScanOutcome::Clean;
     }
@@ -404,6 +418,7 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
     let mut events = Vec::with_capacity(total_edges * 2);
 
     for (ring_idx, ring) in rings.iter().enumerate() {
+        let ring = ring.as_ref();
         let n = ring.len();
         for i in 0..n {
             let a = ring[i];
@@ -411,13 +426,18 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
             if a == b {
                 continue;
             }
-            let (p, q) = if (a[0], a[1]) < (b[0], b[1]) {
-                (a, b)
+            let (p, q, dir) = if (a[0], a[1]) < (b[0], b[1]) {
+                (a, b, 1)
             } else {
-                (b, a)
+                (b, a, -1)
             };
             let seg_id = segs.len();
-            segs.push(SweepSeg { p, q, ring_idx });
+            segs.push(SweepSeg {
+                p,
+                q,
+                ring_idx,
+                dir,
+            });
             if p[0] == q[0] {
                 events.push(SweepEvent {
                     x: p[0],
@@ -467,6 +487,12 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
             }
         }
     };
+
+    // Winding number of the face directly above (towards larger `y`) each non-vertical
+    // segment, valid whenever no crossing or touch has been seen so far.
+    let mut winding_above = vec![0i32; segs.len()];
+    let mut bad_winding = false;
+    let mut starts: Vec<usize> = Vec::new();
 
     let mut verticals: Vec<usize> = Vec::new();
     let mut endpoint_ys: Vec<(i32, usize)> = Vec::new();
@@ -568,27 +594,41 @@ fn scan_rings_topology(rings: &[Vec<[i32; 2]>]) -> ScanOutcome {
             }
         }
 
-        // Phase C: Insert all Start events at `x` (tree order uses advance-to-right).
-        for ev in group {
-            if ev.kind == EventKind::Start {
-                let s = ev.seg_id;
-                let (prev, next) = treap.insert(s, |a, b| cmp_segs_at_x(&segs, a, b, x, false));
-                if let Some(p) = prev
-                    && check_pair(p, s, &mut has_cross_ring_touch)
-                {
-                    return ScanOutcome::NeedsRepair;
-                }
-                if let Some(n) = next
-                    && check_pair(s, n, &mut has_cross_ring_touch)
-                {
-                    return ScanOutcome::NeedsRepair;
-                }
+        // Phase C: Insert all Start events at `x` (tree order uses advance-to-right), bottom
+        // to top so that each segment's predecessor at insertion time is its final lower
+        // neighbour just right of `x`. The face below the new segment is then the face above
+        // that neighbour, which propagates exact winding numbers through the sweep.
+        starts.clear();
+        starts.extend(
+            group
+                .iter()
+                .filter(|ev| ev.kind == EventKind::Start)
+                .map(|ev| ev.seg_id),
+        );
+        if starts.len() > 1 {
+            starts.sort_unstable_by(|&a, &b| cmp_segs_at_x(&segs, a, b, x, false));
+        }
+        for &s in &starts {
+            let (prev, next) = treap.insert(s, |a, b| cmp_segs_at_x(&segs, a, b, x, false));
+            if let Some(p) = prev
+                && check_pair(p, s, &mut has_cross_ring_touch)
+            {
+                return ScanOutcome::NeedsRepair;
             }
+            if let Some(n) = next
+                && check_pair(s, n, &mut has_cross_ring_touch)
+            {
+                return ScanOutcome::NeedsRepair;
+            }
+            let below = prev.map_or(0, |p| winding_above[p]);
+            let above = below + segs[s].dir;
+            winding_above[s] = above;
+            bad_winding |= !(0..=1).contains(&below) || !(0..=1).contains(&above);
         }
     }
 
-    if has_cross_ring_touch {
-        ScanOutcome::CrossRingTouchOnly
+    if has_cross_ring_touch || bad_winding {
+        ScanOutcome::Suspect
     } else {
         ScanOutcome::Clean
     }
@@ -661,11 +701,147 @@ fn round_intersection_i32(a: [i32; 2], b: [i32; 2], c: [i32; 2], d: [i32; 2]) ->
     [ix.clamp(lo_x, hi_x) as i32, iy.clamp(lo_y, hi_y) as i32]
 }
 
-fn collect_snap_splits(edges: &[([i32; 2], [i32; 2], i32)], splits: &mut [Vec<[i32; 2]>]) -> bool {
-    let n = edges.len();
-    let mut any_hit = false;
+/// Outcome of one snap-rounding pass over the current edge set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SnapStep {
+    /// Every candidate pair was examined and no edge needs splitting: the edge set is planar.
+    Converged,
+    /// Every candidate pair was examined and at least one split point was recorded.
+    SplitFound,
+    /// The pair-check budget ran out before every candidate pair was examined. The edge set
+    /// may still hold unresolved crossings or overlaps and must never be treated as planar.
+    BudgetExhausted,
+}
 
-    let mut record = |i: usize, j: usize| {
+type IntBox = ([i32; 2], [i32; 2]);
+
+/// Call `visit(i, j)` exactly once for every unordered pair of `boxes` whose closed bounding
+/// boxes intersect, in `O((n + k) log n)` for `k` reported pairs regardless of how box sizes
+/// are distributed (no global cell size is involved).
+///
+/// Boxes are swept by ascending `x_min`. The boxes still alive in `x` are kept in two
+/// structures over `y`: an ordered set of their `y_min` (reports the boxes starting strictly
+/// inside the new box's `y` span) and a segment tree over the distinct `y_min` values
+/// (reports the boxes whose `y` span contains the new box's `y_min`).
+///
+/// Returns `false` as soon as more than `max_pairs` pairs would be reported; the pairs
+/// visited up to then are an arbitrary subset.
+fn for_each_bbox_overlap(
+    boxes: &[IntBox],
+    max_pairs: usize,
+    mut visit: impl FnMut(usize, usize),
+) -> bool {
+    let n = boxes.len();
+    let mut pairs = 0usize;
+
+    if n <= 128 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (a, b) = (boxes[i], boxes[j]);
+                if a.0[0] <= b.1[0] && b.0[0] <= a.1[0] && a.0[1] <= b.1[1] && b.0[1] <= a.1[1] {
+                    pairs += 1;
+                    if pairs > max_pairs {
+                        return false;
+                    }
+                    visit(i, j);
+                }
+            }
+        }
+        return true;
+    }
+
+    let mut ys: Vec<i32> = boxes.iter().map(|b| b.0[1]).collect();
+    ys.sort_unstable();
+    ys.dedup();
+    let m = ys.len();
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    order.sort_unstable_by_key(|&i| boxes[i as usize].0[0]);
+
+    // `stab[node]` lists boxes whose `y` span covers the node's whole leaf range; entries
+    // that have expired in `x` are dropped lazily when the node is next visited.
+    let mut stab: Vec<Vec<u32>> = vec![Vec::new(); 2 * m];
+    let mut by_y_min: BTreeSet<(i32, u32)> = BTreeSet::new();
+    let mut expiry: BinaryHeap<Reverse<(i32, u32)>> = BinaryHeap::new();
+
+    for &i in &order {
+        let (lo, hi) = boxes[i as usize];
+        while let Some(&Reverse((x_max, j))) = expiry.peek() {
+            if x_max >= lo[0] {
+                break;
+            }
+            expiry.pop();
+            by_y_min.remove(&(boxes[j as usize].0[1], j));
+        }
+
+        // Alive boxes with `lo.y < y_min <= hi.y`.
+        let inside = (Excluded((lo[1], u32::MAX)), Included((hi[1], u32::MAX)));
+        for &(_, j) in by_y_min.range(inside) {
+            pairs += 1;
+            if pairs > max_pairs {
+                return false;
+            }
+            visit(j as usize, i as usize);
+        }
+
+        // Alive boxes with `y_min <= lo.y <= y_max`.
+        let leaf = ys.partition_point(|&y| y < lo[1]);
+        let mut node = leaf + m;
+        while node >= 1 {
+            let list = &mut stab[node];
+            list.retain(|&j| boxes[j as usize].1[0] >= lo[0]);
+            for &j in list.iter() {
+                pairs += 1;
+                if pairs > max_pairs {
+                    return false;
+                }
+                visit(j as usize, i as usize);
+            }
+            node /= 2;
+        }
+
+        by_y_min.insert((lo[1], i));
+        expiry.push(Reverse((hi[0], i)));
+        let mut l = leaf + m;
+        let mut r = ys.partition_point(|&y| y <= hi[1]) + m;
+        while l < r {
+            if l & 1 == 1 {
+                stab[l].push(i);
+                l += 1;
+            }
+            if r & 1 == 1 {
+                r -= 1;
+                stab[r].push(i);
+            }
+            l /= 2;
+            r /= 2;
+        }
+    }
+    true
+}
+
+/// Record, for every edge, the grid points at which other edges cross or touch its open
+/// interior. Candidate pairs are the edges whose bounding boxes intersect, found by a
+/// scale-invariant sweep, so a few huge edges cannot degrade the search for many tiny ones.
+///
+/// At most `max_pair_checks` candidate pairs are examined; running out is reported as
+/// [`SnapStep::BudgetExhausted`], never as convergence.
+fn collect_snap_splits(
+    edges: &[([i32; 2], [i32; 2], i32)],
+    splits: &mut [Vec<[i32; 2]>],
+    max_pair_checks: usize,
+) -> SnapStep {
+    let mut any_hit = false;
+    let boxes: Vec<IntBox> = edges
+        .iter()
+        .map(|&(a, b, _)| {
+            (
+                [a[0].min(b[0]), a[1].min(b[1])],
+                [a[0].max(b[0]), a[1].max(b[1])],
+            )
+        })
+        .collect();
+
+    let complete = for_each_bbox_overlap(&boxes, max_pair_checks, |i, j| {
         let (a, b, _) = edges[i];
         let (c, d, _) = edges[j];
         match segment_relation(a, b, c, d) {
@@ -699,47 +875,15 @@ fn collect_snap_splits(edges: &[([i32; 2], [i32; 2], i32)], splits: &mut [Vec<[i
                 }
             }
         }
-    };
+    });
 
-    if n <= 128 {
-        for i in 0..n {
-            for j in (i + 1)..n {
-                record(i, j);
-            }
-        }
-        return any_hit;
+    if !complete {
+        SnapStep::BudgetExhausted
+    } else if any_hit {
+        SnapStep::SplitFound
+    } else {
+        SnapStep::Converged
     }
-
-    // Sweep-and-prune along the axis with smaller average span, with a hard pair-check cap.
-    let mut sum_dx = 0u128;
-    let mut sum_dy = 0u128;
-    for &(a, b, _) in edges {
-        sum_dx += (i128::from(a[0]) - i128::from(b[0])).unsigned_abs();
-        sum_dy += (i128::from(a[1]) - i128::from(b[1])).unsigned_abs();
-    }
-    let axis = usize::from(sum_dy < sum_dx);
-
-    let mut order: Vec<(i32, i32, usize)> = edges
-        .iter()
-        .enumerate()
-        .map(|(i, &(a, b, _))| (a[axis].min(b[axis]), a[axis].max(b[axis]), i))
-        .collect();
-    order.sort_unstable_by_key(|&(lo, hi, _)| (lo, hi));
-
-    let mut active: Vec<(i32, usize)> = Vec::new();
-    let mut checks = 0usize;
-    for (lo, hi, i) in order {
-        active.retain(|&(a_hi, _)| a_hi >= lo);
-        for &(_, j) in &active {
-            checks += 1;
-            if checks > MAX_PAIR_CHECKS_PER_PASS {
-                return any_hit;
-            }
-            record(i, j);
-        }
-        active.push((hi, i));
-    }
-    any_hit
 }
 
 /// Exact CW angular ordering of vectors around the origin in Y-down coordinates
@@ -773,24 +917,35 @@ fn ray_winding_delta(pt: [i32; 2], a: [i32; 2], b: [i32; 2], w: i32) -> i32 {
 
 /// Repair a set of quantized integer rings via iterative exact `i128` snap-rounding and
 /// positive-winding (`w > 0`) planar face boundary extraction.
-fn repair_int_rings(rings: Vec<Vec<[i32; 2]>>) -> Vec<Vec<[i32; 2]>> {
+///
+/// Returns `None` if snap-rounding did not converge to a planar edge set (pair-check budget,
+/// pass limit or edge limit hit): face extraction is only meaningful on a planar subdivision,
+/// so nothing is extracted from an incomplete one.
+fn repair_int_rings(rings: &[IntRing], max_pair_checks: usize) -> Option<Vec<IntRing>> {
     let mut edge_weights: BTreeMap<([i32; 2], [i32; 2]), i32> = BTreeMap::new();
-    for ring in &rings {
+    for ring in rings {
         let n = ring.len();
         for i in 0..n {
             add_weighted_edge(&mut edge_weights, ring[i], ring[(i + 1) % n], 1);
         }
     }
     if edge_weights.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
+    let mut converged = false;
     for _ in 0..MAX_SNAP_PASSES {
         let edges: Vec<([i32; 2], [i32; 2], i32)> =
             edge_weights.iter().map(|(&(a, b), &w)| (a, b, w)).collect();
         let mut splits: Vec<Vec<[i32; 2]>> = vec![Vec::new(); edges.len()];
-        if !collect_snap_splits(&edges, &mut splits) {
-            break;
+        match collect_snap_splits(&edges, &mut splits, max_pair_checks) {
+            SnapStep::Converged => {
+                converged = true;
+                break;
+            }
+            // Incomplete pass: the edge set is not known to be planar.
+            SnapStep::BudgetExhausted => break,
+            SnapStep::SplitFound => {}
         }
 
         let mut next_weights: BTreeMap<([i32; 2], [i32; 2]), i32> = BTreeMap::new();
@@ -819,13 +974,15 @@ fn repair_int_rings(rings: Vec<Vec<[i32; 2]>>) -> Vec<Vec<[i32; 2]>> {
             add_weighted_edge(&mut next_weights, prev, b, w);
         }
         edge_weights = next_weights;
-        if edge_weights.is_empty() || edge_weights.len() > MAX_REPAIR_EDGES {
+        if edge_weights.is_empty() {
+            return Some(Vec::new());
+        }
+        if edge_weights.len() > MAX_REPAIR_EDGES {
             break;
         }
     }
-
-    if edge_weights.is_empty() {
-        return Vec::new();
+    if !converged {
+        return None;
     }
 
     // Build half-edge planar subdivision.
@@ -943,6 +1100,42 @@ fn repair_int_rings(rings: Vec<Vec<[i32; 2]>>) -> Vec<Vec<[i32; 2]>> {
         comp_outer_face.push(outer_f);
     }
 
+    // Winding number of each component's outer face: cast a ray from the component's minimum
+    // vertex against the edges of all other components. Components are visited in ascending
+    // `y` while an active list holds only the edges whose half-open `y` span contains the
+    // ray, keeping this near-linear for features with many disjoint parts.
+    let mut comp_base_w = vec![0i32; comp_min_v.len()];
+    if comp_min_v.len() > 1 {
+        let y_span = |k: usize| {
+            let (a, b, _) = undir[k];
+            (a[1].min(b[1]), a[1].max(b[1]))
+        };
+        let mut by_min_y: Vec<usize> = (0..undir.len())
+            .filter(|&k| undir[k].0[1] != undir[k].1[1])
+            .collect();
+        by_min_y.sort_unstable_by_key(|&k| y_span(k).0);
+        let mut comp_order: Vec<usize> = (0..comp_min_v.len()).collect();
+        comp_order.sort_unstable_by_key(|&cid| comp_min_v[cid][1]);
+        let mut active: Vec<usize> = Vec::new();
+        let mut next = 0usize;
+        for cid in comp_order {
+            let v_min = comp_min_v[cid];
+            while next < by_min_y.len() && y_span(by_min_y[next]).0 <= v_min[1] {
+                active.push(by_min_y[next]);
+                next += 1;
+            }
+            active.retain(|&k| y_span(k).1 > v_min[1]);
+            let mut base_w = 0i32;
+            for &k in &active {
+                if edge_comp[k] != cid {
+                    let (a, b, w) = undir[k];
+                    base_w = base_w.saturating_add(ray_winding_delta(v_min, a, b, w));
+                }
+            }
+            comp_base_w[cid] = base_w;
+        }
+    }
+
     let mut face_winding = vec![0i32; face_edges.len()];
     let mut face_visited = vec![false; face_edges.len()];
     let mut f_queue: VecDeque<usize> = VecDeque::new();
@@ -952,16 +1145,7 @@ fn repair_int_rings(rings: Vec<Vec<[i32; 2]>>) -> Vec<Vec<[i32; 2]>> {
         if outer_f == usize::MAX || face_visited[outer_f] {
             continue;
         }
-        let mut base_w = 0i32;
-        if comp_min_v.len() > 1 {
-            let v_min = comp_min_v[cid];
-            for (k, &(a, b, w)) in undir.iter().enumerate() {
-                if edge_comp[k] != cid {
-                    base_w = base_w.saturating_add(ray_winding_delta(v_min, a, b, w));
-                }
-            }
-        }
-        face_winding[outer_f] = base_w;
+        face_winding[outer_f] = comp_base_w[cid];
         face_visited[outer_f] = true;
         f_queue.push_back(outer_f);
         while let Some(f) = f_queue.pop_front() {
@@ -985,10 +1169,10 @@ fn repair_int_rings(rings: Vec<Vec<[i32; 2]>>) -> Vec<Vec<[i32; 2]>> {
         }
     }
     if dir_edges.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
-    trace_simple_rings(&dir_edges)
+    Some(trace_simple_rings(&dir_edges))
 }
 
 /// Trace simple closed rings from balanced boundary directed edges, splitting pinch vertices
@@ -1054,133 +1238,325 @@ fn trace_simple_rings(dir_edges: &[([i32; 2], [i32; 2])]) -> Vec<Vec<[i32; 2]>> 
     out
 }
 
-/// Check whether a non-crossing hole lies inside (or touches the boundary from inside of) `ext`.
-fn hole_inside_exterior(hole: &[[i32; 2]], ext: &[[i32; 2]], check_all_vertices: bool) -> bool {
+/// Check whether `hole` lies inside `ext`, given that the two rings neither cross nor overlap
+/// along an edge (they may share isolated boundary points).
+///
+/// The hole is then connected and never crosses `ext`'s boundary, and no hole edge midpoint
+/// can lie on that boundary, so a single edge midpoint decides containment exactly in
+/// `O(ext.len())`.
+fn hole_inside_exterior(hole: &[[i32; 2]], ext: &[[i32; 2]]) -> bool {
     if hole.len() < 3 || ext.len() < 3 {
         return false;
     }
-    if check_all_vertices {
-        for &p in hole {
-            if !point_in_or_on_int_ring_2x([i64::from(p[0]) * 2, i64::from(p[1]) * 2], ext) {
-                return false;
-            }
-        }
-        let n = hole.len();
-        for i in 0..n {
-            let a = hole[i];
-            let b = hole[(i + 1) % n];
-            let mid2 = [
-                i64::from(a[0]) + i64::from(b[0]),
-                i64::from(a[1]) + i64::from(b[1]),
-            ];
-            if !point_in_or_on_int_ring_2x(mid2, ext) {
-                return false;
-            }
-        }
-        true
-    } else {
-        // When no edges cross or T-touch between rings, the hole is connected and never crosses
-        // `ext`'s boundary, so a single edge midpoint decides containment exactly in O(ext.len()).
-        let a = hole[0];
-        let b = hole[1];
-        let mid2 = [
-            i64::from(a[0]) + i64::from(b[0]),
-            i64::from(a[1]) + i64::from(b[1]),
-        ];
-        point_in_or_on_int_ring_2x(mid2, ext)
-    }
+    let a = hole[0];
+    let b = hole[1];
+    let mid2 = [
+        i64::from(a[0]) + i64::from(b[0]),
+        i64::from(a[1]) + i64::from(b[1]),
+    ];
+    point_in_or_on_int_ring_2x(mid2, ext)
 }
 
-fn assign_holes_to_exteriors(rings: Vec<IntRing>, check_all_vertices: bool) -> Vec<IntPolygon> {
+/// Group `rings` into `(exterior, holes)` polygons by attaching every hole (`area < 0`) to the
+/// innermost (smallest-area) exterior (`area > 0`) containing it, appending to `out`.
+///
+/// Returns `false` if some hole lies inside no exterior and was dropped.
+fn assign_holes_to_exteriors(rings: Vec<IntRing>, out: &mut Vec<IntPolygon>) -> bool {
     let (exteriors, holes): (Vec<_>, Vec<_>) = rings
         .into_iter()
         .partition(|ring| shoelace_2x_i128(ring) > 0);
     if exteriors.is_empty() {
-        return Vec::new();
+        return holes.is_empty();
     }
+    let base = out.len();
     if holes.is_empty() {
-        return exteriors.into_iter().map(|e| (e, Vec::new())).collect();
+        out.extend(exteriors.into_iter().map(|e| (e, Vec::new())));
+        return true;
     }
 
     let ext_bboxes: Vec<([i32; 2], [i32; 2])> = exteriors.iter().map(|e| ring_bbox(e)).collect();
-    let mut grouped: Vec<IntPolygon> = exteriors.into_iter().map(|e| (e, Vec::new())).collect();
+    // Nested exteriors (an island inside a hole) need the innermost match; a lone exterior
+    // needs no area ranking.
+    let ext_areas: Vec<i128> = if exteriors.len() > 1 {
+        exteriors.iter().map(|e| shoelace_2x_i128(e)).collect()
+    } else {
+        vec![0]
+    };
+    out.extend(exteriors.into_iter().map(|e| (e, Vec::new())));
 
+    let mut all_assigned = true;
     for hole in holes {
         let h_bbox = ring_bbox(&hole);
-        if let Some(ei) = grouped.iter().enumerate().position(|(ei, (ext, _))| {
-            bbox_contains(ext_bboxes[ei], h_bbox)
-                && hole_inside_exterior(&hole, ext, check_all_vertices)
-        }) {
-            grouped[ei].1.push(hole);
+        let innermost = out[base..]
+            .iter()
+            .enumerate()
+            .filter(|&(ei, (ext, _))| {
+                bbox_contains(ext_bboxes[ei], h_bbox) && hole_inside_exterior(&hole, ext)
+            })
+            .min_by_key(|&(ei, _)| ext_areas[ei])
+            .map(|(ei, _)| ei);
+        match innermost {
+            Some(ei) => out[base + ei].1.push(hole),
+            None => all_assigned = false,
         }
     }
-    grouped
+    all_assigned
 }
 
-/// Validate quantized integer rings and repair any self-intersections, exterior/hole
-/// crossings, or escaped holes on the integer grid.
+/// Validate the quantized integer rings of one feature (`polygons[i]` holds the oriented
+/// exterior and hole rings of the feature's `i`-th polygon) and repair any self-intersections,
+/// exterior/hole crossings, escaped holes, rings touching along an edge or at a T-junction,
+/// and overlapping or edge-sharing polygons on the integer grid.
 ///
-/// Returns `(exterior, holes)` groups ready for MVT 2.1 command emission.
-pub(super) fn validate_and_repair_int_rings(rings: Vec<IntRing>) -> Vec<IntPolygon> {
-    if rings.is_empty() {
+/// Returns `(exterior, holes)` groups ready for MVT 2.1 command emission that decode to a
+/// valid OGC `Polygon` / `MultiPolygon`. Features that are already valid are returned
+/// untouched in input order.
+pub(super) fn validate_and_repair_feature(mut polygons: Vec<Vec<IntRing>>) -> Vec<IntPolygon> {
+    polygons.retain(|rings| !rings.is_empty());
+    if polygons.is_empty() {
         return Vec::new();
     }
 
-    match scan_rings_topology(&rings) {
-        ScanOutcome::Clean => assign_holes_to_exteriors(rings, false),
-        ScanOutcome::CrossRingTouchOnly => {
-            // Check whether every hole stays inside an exterior; if any hole snuck outside
-            // through a T-junction vertex, run full planar repair.
-            let (exteriors, holes): (Vec<_>, Vec<_>) =
-                rings.iter().partition(|ring| shoelace_2x_i128(ring) > 0);
-            if exteriors.is_empty() {
-                return Vec::new();
+    let outcome = {
+        let all: Vec<&[[i32; 2]]> = polygons.iter().flatten().map(Vec::as_slice).collect();
+        scan_rings_topology(&all)
+    };
+    let multi = polygons.len() > 1;
+    let mut rings: Vec<IntRing> = Vec::new();
+    if outcome == ScanOutcome::Clean {
+        // Fast path: holes stay with their own polygon's exterior(s).
+        let mut out = Vec::with_capacity(polygons.len());
+        let mut all_assigned = true;
+        for poly in polygons {
+            all_assigned &= assign_holes_to_exteriors(poly, &mut out);
+        }
+        if all_assigned {
+            return out;
+        }
+        // A hole fitting none of its own polygon's exteriors was dropped; whatever it used to
+        // cut out of a sibling polygon is re-validated below.
+        for (ext, holes) in out {
+            rings.push(ext);
+            rings.extend(holes);
+        }
+    } else {
+        // Repair every polygon on its own first so that a polygon's negative-winding
+        // artefacts (e.g. the escaped part of a hole) cannot erase area of a sibling polygon,
+        // then union the per-polygon solid regions if they still touch or overlap each other.
+        for poly in polygons {
+            if multi && scan_rings_topology(&poly) == ScanOutcome::Clean {
+                rings.extend(poly);
+            } else {
+                rings.extend(repair_and_filter(poly, MAX_PAIR_CHECKS_PER_PASS));
             }
-            let ext_bboxes: Vec<_> = exteriors.iter().map(|e| ring_bbox(e)).collect();
-            let mut needs_repair = false;
-            for hole in &holes {
-                let h_bbox = ring_bbox(hole);
-                let fully_inside = exteriors.iter().enumerate().any(|(ei, ext)| {
-                    bbox_contains(ext_bboxes[ei], h_bbox) && hole_inside_exterior(hole, ext, true)
-                });
-                if !fully_inside {
-                    // Check if the hole is partially inside some exterior (escaped through a
-                    // T-junction) vs completely outside (safely dropped by assignment).
-                    let partially_inside = exteriors.iter().any(|ext| {
-                        hole.iter().any(|&p| {
-                            point_in_or_on_int_ring_2x(
-                                [i64::from(p[0]) * 2, i64::from(p[1]) * 2],
-                                ext,
-                            )
-                        })
-                    });
-                    if partially_inside {
-                        needs_repair = true;
-                        break;
-                    }
+        }
+    }
+    if multi && scan_rings_topology(&rings) != ScanOutcome::Clean {
+        rings = repair_and_filter(rings, MAX_PAIR_CHECKS_PER_PASS);
+    }
+    let mut out = Vec::new();
+    assign_holes_to_exteriors(rings, &mut out);
+    out
+}
+
+/// Planar repair that never lets an incomplete repair through.
+///
+/// A converged repair is exact and is accepted unless the sweep still finds a crossing. If
+/// snap-rounding did not converge (pair-check budget, pass limit or edge limit), only the
+/// input rings that are provably valid as they are get kept.
+fn repair_and_filter(rings: Vec<IntRing>, max_pair_checks: usize) -> Vec<IntRing> {
+    match repair_int_rings(&rings, max_pair_checks) {
+        Some(repaired) if scan_rings_topology(&repaired) != ScanOutcome::NeedsRepair => repaired,
+        Some(repaired) => salvage_valid_rings(repaired),
+        None => salvage_valid_rings(rings),
+    }
+}
+
+/// Conservative fallback for rings without a validity guarantee: keep only groups of rings
+/// that are provably valid on their own and cannot interact with anything else.
+///
+/// Rings are clustered by transitive bounding-box intersection. A cluster is kept only if its
+/// rings are simple, pairwise disjoint (not even sharing a vertex) and have face winding
+/// numbers within `{0, 1}`; every other cluster is dropped whole. Kept clusters have disjoint
+/// bounding boxes, so their union is a valid OGC `MultiPolygon`.
+fn salvage_valid_rings(rings: Vec<IntRing>) -> Vec<IntRing> {
+    let n = rings.len();
+    let boxes: Vec<IntBox> = rings.iter().map(|r| ring_bbox(r)).collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let complete = for_each_bbox_overlap(&boxes, MAX_PAIR_CHECKS_PER_PASS, |i, j| {
+        let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+        parent[ri] = rj;
+    });
+    if !complete {
+        return Vec::new();
+    }
+
+    let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        clusters.entry(find(&mut parent, i)).or_default().push(i);
+    }
+    let mut keep = vec![false; n];
+    let mut seen: HashSet<[i32; 2]> = HashSet::new();
+    for members in clusters.values() {
+        let group: Vec<&[[i32; 2]]> = members.iter().map(|&i| rings[i].as_slice()).collect();
+        seen.clear();
+        let valid = group.iter().all(|r| r.len() >= 3)
+            && scan_rings_topology(&group) == ScanOutcome::Clean
+            && group.iter().all(|r| r.iter().all(|&p| seen.insert(p)));
+        if valid {
+            for &i in members {
+                keep[i] = true;
+            }
+        }
+    }
+    let mut keep = keep.into_iter();
+    rings
+        .into_iter()
+        .filter(|_| keep.next() == Some(true))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(x: i32, y: i32, size: i32) -> IntRing {
+        vec![[x, y], [x + size, y], [x + size, y + size], [x, y + size]]
+    }
+
+    fn ring_edges(rings: &[IntRing]) -> Vec<([i32; 2], [i32; 2], i32)> {
+        let mut edges = Vec::new();
+        for ring in rings {
+            for i in 0..ring.len() {
+                edges.push((ring[i], ring[(i + 1) % ring.len()], 1));
+            }
+        }
+        edges
+    }
+
+    fn canonical(ring: &[[i32; 2]]) -> IntRing {
+        let mut pts = ring.to_vec();
+        pts.sort_unstable();
+        pts
+    }
+
+    /// The mixed-scale layout of the #70 review: 800 unit squares, one huge square and two
+    /// rectangles sharing part of an edge.
+    fn mixed_scale_rings() -> Vec<IntRing> {
+        let mut rings = Vec::new();
+        for row in 0..20 {
+            for col in 0..40 {
+                rings.push(square(col * 2, row * 2, 1));
+            }
+        }
+        rings.push(square(100_000, 100_000, 100_000));
+        rings.push(square(1000, 1000, 10));
+        rings.push(square(1010, 1005, 10));
+        rings
+    }
+
+    #[test]
+    fn bbox_overlap_sweep_matches_brute_force_on_mixed_scales() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as i32
+        };
+        let mut boxes: Vec<IntBox> = Vec::new();
+        for k in 0..600 {
+            // Sizes from degenerate points to boxes covering everything.
+            let size = [0, 1, 3, 40, 2_000][k % 5];
+            let (x, y) = (next(2_000) - 1_000, next(2_000) - 1_000);
+            boxes.push(([x, y], [x + next(size + 1), y + next(size + 1)]));
+        }
+        let mut expected = Vec::new();
+        for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                let (a, b) = (boxes[i], boxes[j]);
+                if a.0[0] <= b.1[0] && b.0[0] <= a.1[0] && a.0[1] <= b.1[1] && b.0[1] <= a.1[1] {
+                    expected.push((i, j));
                 }
             }
-            if !needs_repair {
-                return assign_holes_to_exteriors(rings, true);
-            }
-            finish_repaired(repair_int_rings(rings))
         }
-        ScanOutcome::NeedsRepair => finish_repaired(repair_int_rings(rings)),
-    }
-}
+        let mut got = Vec::new();
+        assert!(for_each_bbox_overlap(&boxes, usize::MAX, |i, j| {
+            got.push((i.min(j), i.max(j)));
+        }));
+        got.sort_unstable();
+        assert_eq!(got, expected);
+        assert!(expected.len() > 1_000);
 
-fn finish_repaired(repaired: Vec<IntRing>) -> Vec<IntPolygon> {
-    if repaired.is_empty() {
-        return Vec::new();
+        // The budget is exact: one pair short is reported as incomplete.
+        assert!(for_each_bbox_overlap(&boxes, expected.len(), |_, _| {}));
+        assert!(!for_each_bbox_overlap(
+            &boxes,
+            expected.len() - 1,
+            |_, _| {}
+        ));
+        assert!(!for_each_bbox_overlap(&boxes[..100], 0, |_, _| {}));
     }
-    // Defensive post-check: if pathological non-convergent input still had a self-intersecting
-    // ring after MAX_SNAP_PASSES, drop only the offending ring rather than emitting invalid MVT.
-    let valid: Vec<Vec<[i32; 2]>> = match scan_rings_topology(&repaired) {
-        ScanOutcome::Clean | ScanOutcome::CrossRingTouchOnly => repaired,
-        ScanOutcome::NeedsRepair => repaired
-            .into_iter()
-            .filter(|r| scan_rings_topology(std::slice::from_ref(r)) == ScanOutcome::Clean)
-            .collect(),
-    };
-    assign_holes_to_exteriors(valid, true)
+
+    #[test]
+    fn snap_splits_are_scale_invariant_and_report_budget_exhaustion() {
+        let edges = ring_edges(&mixed_scale_rings());
+        let mut splits = vec![Vec::new(); edges.len()];
+        // Only edges meeting at ring corners plus the two rectangles are candidates: far
+        // below the production budget, and far below the 5,118,400 same-bucket pairs.
+        assert_eq!(
+            collect_snap_splits(&edges, &mut splits, 10_000),
+            SnapStep::SplitFound
+        );
+        let mut found: Vec<[i32; 2]> = splits.into_iter().flatten().collect();
+        found.sort_unstable();
+        found.dedup();
+        assert_eq!(found, [[1010, 1005], [1010, 1010]]);
+
+        // Running out of budget is never reported as convergence, hit or no hit.
+        let mut splits = vec![Vec::new(); edges.len()];
+        assert_eq!(
+            collect_snap_splits(&edges, &mut splits, 100),
+            SnapStep::BudgetExhausted
+        );
+        let clean = ring_edges(&[square(0, 0, 4), square(10, 0, 4)]);
+        let mut splits = vec![Vec::new(); clean.len()];
+        assert_eq!(
+            collect_snap_splits(&clean, &mut splits, 7),
+            SnapStep::BudgetExhausted
+        );
+        assert_eq!(
+            collect_snap_splits(&clean, &mut splits, 8),
+            SnapStep::Converged
+        );
+    }
+
+    #[test]
+    fn budget_exhausted_repair_keeps_only_provably_valid_rings() {
+        let rings = mixed_scale_rings();
+        assert!(repair_int_rings(&rings, 100).is_none());
+
+        let out = repair_and_filter(rings.clone(), 100);
+        assert_eq!(scan_rings_topology(&out), ScanOutcome::Clean);
+        // The unrepaired edge-sharing rectangles are dropped, everything else survives.
+        assert_eq!(out.len(), 801);
+        let kept: HashSet<IntRing> = out.iter().map(|r| canonical(r)).collect();
+        for ring in &rings[..801] {
+            assert!(kept.contains(&canonical(ring)), "lost {ring:?}");
+        }
+
+        // With the production budget the same input is fully repaired.
+        let out = repair_and_filter(rings, MAX_PAIR_CHECKS_PER_PASS);
+        assert_eq!(scan_rings_topology(&out), ScanOutcome::Clean);
+        assert_eq!(out.len(), 802);
+        let area: i128 = out.iter().map(|r| shoelace_2x_i128(r)).sum();
+        assert_eq!(area, 2 * (800 + 100_000 * 100_000 + 200));
+    }
 }

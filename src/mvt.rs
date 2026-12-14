@@ -1417,6 +1417,9 @@ fn encode_polygons_with(
     let mut clip_b: Vec<[f64; 2]> = Vec::new();
     let mut seen_scratch: HashSet<[i32; 2]> = HashSet::new();
 
+    // Candidate rings of every polygon of the feature; topology is validated across the whole
+    // feature so polygons that overlap or share an edge after quantization are merged.
+    let mut feature_polys: Vec<Vec<topology::IntRing>> = Vec::with_capacity(polygons.len());
     for poly in polygons {
         let mut rings = Vec::with_capacity(1 + poly.holes.len());
         let all_rings = std::iter::once(&poly.exterior).chain(&poly.holes);
@@ -1448,13 +1451,17 @@ fn encode_polygons_with(
         if rings.is_empty() {
             continue;
         }
-        let candidate_rings =
-            split_clip_bridge_rings(rings, min_b as i32, max_b as i32, &mut seen_scratch);
-        for (ext_c, holes) in topology::validate_and_repair_int_rings(candidate_rings) {
-            emit_ring_cmds(&ext_c, &mut cmds, &mut cx, &mut cy);
-            for hole in &holes {
-                emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
-            }
+        feature_polys.push(split_clip_bridge_rings(
+            rings,
+            min_b as i32,
+            max_b as i32,
+            &mut seen_scratch,
+        ));
+    }
+    for (ext_c, holes) in topology::validate_and_repair_feature(feature_polys) {
+        emit_ring_cmds(&ext_c, &mut cmds, &mut cx, &mut cy);
+        for hole in &holes {
+            emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
         }
     }
     cmds
