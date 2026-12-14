@@ -85,7 +85,17 @@ impl BandScratch {
             && let Some(pos) = rev_list.iter().position(|&idx| self.segs[idx].v == u)
         {
             let rev_idx = rev_list.swap_remove(pos);
-            self.canceled[rev_idx] = true;
+            if rev_list.is_empty() {
+                self.out_adj.remove(&v);
+            }
+            if rev_idx + 1 == self.segs.len() {
+                // The partner is the newest segment (typically pushed by the same cell): reclaim
+                // it outright so the pair never occupies memory or edge budget.
+                self.segs.pop();
+                self.canceled.pop();
+            } else {
+                self.canceled[rev_idx] = true;
+            }
             return;
         }
         let idx = self.segs.len();
@@ -104,9 +114,11 @@ impl BandScratch {
 
 /// March filled `[breaks[i], breaks[i+1])` isobands across `grid`.
 ///
-/// Directed band-boundary segments are charged against the edge budget (and, since every
-/// segment becomes at least one output vertex, against the vertex cap) as they are
-/// collected, so noisy grids fail before the full segment graph is materialized.
+/// The edge budget is charged with the peak number of directed band-boundary segments held in
+/// memory (including ones later canceled as exact antiparallel threshold ties but still
+/// stored), so noisy grids fail before the full segment graph is materialized. The vertex cap is charged only against
+/// the surviving output rings (closing vertex included), since canceled segments and collapsed
+/// spikes never reach the output.
 pub(crate) fn march<T: Scalar>(
     grid: &Raster<'_, T>,
     breaks: &[f64],
@@ -121,7 +133,7 @@ pub(crate) fn march<T: Scalar>(
     }
     let w = grid.width;
     let h = grid.height;
-    let mut budget = Budget::new(limits, true);
+    let mut budget = Budget::new(limits, false);
 
     let cell_cols = w - 1;
     let cell_rows = h - 1;
@@ -143,6 +155,8 @@ pub(crate) fn march<T: Scalar>(
     for pair in breaks.windows(2) {
         let [lo, hi] = [pair[0], pair[1]];
         scratch.clear();
+        // High-water mark of `scratch.segs` already charged to the edge budget for this band.
+        let mut charged = 0usize;
 
         let edge_pt = |side: CellEdge,
                        c: usize,
@@ -246,8 +260,6 @@ pub(crate) fn march<T: Scalar>(
                 if states == [0; 4] || states == [2; 4] {
                     continue;
                 }
-
-                let before = scratch.segs.len();
 
                 // Orient the lower and upper isolines in opposite directions to bound [lo, hi).
                 for (z, kind, above) in [
@@ -367,7 +379,10 @@ pub(crate) fn march<T: Scalar>(
                         _ => {}
                     }
                 }
-                budget.charge_edges(scratch.segs.len() - before)?;
+                if scratch.segs.len() > charged {
+                    budget.charge_edges(scratch.segs.len() - charged)?;
+                    charged = scratch.segs.len();
+                }
             }
         }
 
@@ -375,8 +390,14 @@ pub(crate) fn march<T: Scalar>(
             continue;
         }
 
-        let rings = trace_closed_rings(&mut scratch, &mut budget)?;
+        let rings = trace_closed_rings(&mut scratch);
         let polygons = nest_rings(rings)?;
+        for poly in &polygons {
+            budget.charge_vertices(poly.exterior.len())?;
+            for hole in &poly.holes {
+                budget.charge_vertices(hole.len())?;
+            }
+        }
         if !polygons.is_empty() {
             out.push(Isoband {
                 lower: lo,
@@ -405,10 +426,7 @@ pub(crate) struct TracedRing {
 /// Trace closed directed loops from half-edges, breaking ties at pinch corners via rightmost turn
 /// (smallest CCW angle from incoming back-vector in `(col, row)` Y-down space) and splitting
 /// revisited multi-outgoing junctions into separate simple rings.
-fn trace_closed_rings(
-    scratch: &mut BandScratch,
-    budget: &mut Budget,
-) -> Result<Vec<TracedRing>, Error> {
+fn trace_closed_rings(scratch: &mut BandScratch) -> Vec<TracedRing> {
     let segs = &scratch.segs;
     let canceled = &scratch.canceled;
     let out_adj = &scratch.out_adj;
@@ -418,12 +436,7 @@ fn trace_closed_rings(
     let mut rings = Vec::new();
     let mut junctions: HashMap<TopoVertex, usize> = HashMap::new();
 
-    fn emit_ring(
-        world_slice: &[[f64; 2]],
-        grid_slice: &[[f64; 2]],
-        budget: &mut Budget,
-        rings: &mut Vec<TracedRing>,
-    ) -> Result<(), Error> {
+    fn emit_ring(world_slice: &[[f64; 2]], grid_slice: &[[f64; 2]], rings: &mut Vec<TracedRing>) {
         // Drop consecutive equal world points and collapse A-B-A out-and-back spikes (which
         // appear when extreme fills collapse distinct nodes onto one world point), keeping the
         // grid ring parallel to the world ring.
@@ -460,7 +473,7 @@ fn trace_closed_rings(
             }
         }
         if keep.len() < 3 {
-            return Ok(());
+            return;
         }
         let world_vec: Vec<[f64; 2]>;
         let grid_vec: Vec<[f64; 2]>;
@@ -475,7 +488,7 @@ fn trace_closed_rings(
         if !(g_area2.is_finite() && g_noise.is_finite() && g_area2.abs() > g_noise) {
             let (exact_area2, exact_sign) = shoelace_2x_exact_f64(grid_slice);
             if exact_sign == 0 {
-                return Ok(());
+                return;
             }
             g_area2 = exact_area2;
             g_noise = 4.0 * f64::EPSILON * g_area2.abs();
@@ -498,7 +511,6 @@ fn trace_closed_rings(
         let mut grid = Vec::with_capacity(grid_slice.len() + 1);
         grid.extend_from_slice(grid_slice);
         grid.push(grid_slice[0]);
-        budget.charge_vertices(1)?;
         rings.push(TracedRing {
             world,
             grid,
@@ -506,7 +518,6 @@ fn trace_closed_rings(
             noise: g_noise,
             visible,
         });
-        Ok(())
     }
 
     for start_idx in 0..segs.len() {
@@ -523,7 +534,6 @@ fn trace_closed_rings(
         let mut prev_g = first.gu;
         let mut cur_g = first.gv;
 
-        budget.charge_vertices(2)?;
         junctions.clear();
 
         while cur_v != start_v {
@@ -533,12 +543,7 @@ fn trace_closed_rings(
             if cands.len() > 1 {
                 let pos = verts.len() - 1;
                 if let Some(&first_pos) = junctions.get(&cur_v) {
-                    emit_ring(
-                        &pts[first_pos..pos],
-                        &g_pts[first_pos..pos],
-                        budget,
-                        &mut rings,
-                    )?;
+                    emit_ring(&pts[first_pos..pos], &g_pts[first_pos..pos], &mut rings);
                     for v in &verts[first_pos + 1..pos] {
                         junctions.remove(v);
                     }
@@ -562,16 +567,15 @@ fn trace_closed_rings(
                 verts.push(cur_v);
                 pts.push(ns.pv);
                 g_pts.push(ns.gv);
-                budget.charge_vertices(1)?;
             }
         }
 
         if cur_v == start_v {
-            emit_ring(&pts, &g_pts, budget, &mut rings)?;
+            emit_ring(&pts, &g_pts, &mut rings);
         }
     }
 
-    Ok(rings)
+    rings
 }
 
 /// Origin-shifted shoelace `2 * area` together with a locally conditioned arithmetic
