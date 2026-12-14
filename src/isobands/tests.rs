@@ -449,3 +449,33 @@ fn bbox_index_matches_brute_force_containment() {
     BboxIndex::new(Vec::new()).query([0.0, 0.0], &mut got);
     assert!(got.is_empty());
 }
+
+#[test]
+fn extreme_fill_has_no_duplicate_vertices_or_spikes() {
+    let bands = NodeGrid::vertices(
+        [0., 0., 2., 2.],
+        3,
+        3,
+        vec![0.5, 5., -3.4028e38, 0.5, 5., -3.4028e38, 0.5, 0.5, 0.5],
+    )
+    .unwrap()
+    .isobands(&[0., 1.])
+    .unwrap();
+    for band in &bands {
+        for poly in &band.polygons {
+            for ring in std::iter::once(&poly.exterior).chain(&poly.holes) {
+                for w in ring.windows(2) {
+                    assert_ne!(w[0], w[1], "duplicate consecutive vertex in {ring:?}");
+                }
+                for w in ring.windows(3) {
+                    assert_ne!(w[0], w[2], "A-B-A spike in {ring:?}");
+                }
+                // Closed ring: also check across the seam.
+                let n = ring.len();
+                if n > 3 {
+                    assert_ne!(ring[n - 2], ring[1], "A-B-A spike across seam in {ring:?}");
+                }
+            }
+        }
+    }
+}

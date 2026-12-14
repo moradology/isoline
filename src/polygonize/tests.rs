@@ -272,3 +272,31 @@ fn edge_budget_aborts_huge_grid_and_classification_matches_reference() {
         "{err:?}"
     );
 }
+
+/// A large shared background class followed by many tiny classes must stay correct (and, with
+/// the capacity-aware `out_adj` reset, fast: no O(capacity) clear per tiny class).
+#[test]
+fn large_background_with_many_small_classes() {
+    let (w, h) = (400usize, 400usize);
+    let mut vals = vec![0.0; w * h];
+    let n_classes = 200usize;
+    for k in 0..n_classes {
+        // Isolated 1-pixel islands on a stride so none touch.
+        let r = 2 * (k / 100) * 3 + 1;
+        let c = 2 * (k % 100) * 2 + 1;
+        vals[r * w + c] = (k + 1) as f64;
+    }
+    let grid = CellGrid::new([0.0, 0.0, w as f64, h as f64], w, h, vals).unwrap();
+    let classes = grid.polygonize_with_limits(Limits::UNLIMITED).unwrap();
+    assert_eq!(classes.len(), n_classes + 1);
+    for cp in &classes {
+        if cp.class == 0 {
+            assert_eq!(cp.polygons.len(), 1);
+            assert_eq!(cp.polygons[0].holes.len(), n_classes);
+        } else {
+            assert_eq!(cp.polygons.len(), 1);
+            assert!(cp.polygons[0].holes.is_empty());
+            assert_eq!(shoelace_2x_f64(&cp.polygons[0].exterior).abs(), 2.0);
+        }
+    }
+}
