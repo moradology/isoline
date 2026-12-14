@@ -376,6 +376,32 @@ pub(crate) fn march<T: Scalar>(
     let mut scratch = ContourScratch::new();
     let mut out = Vec::new();
 
+    // Finite (min, max) per (cell-row, CHUNK-column block) over the 2-row node window the
+    // cells touch. A level `z` can only produce segments in a chunk if `min < z && z <= max`
+    // (mask needs some corner `>= z` and some `< z`); non-finite nodes are ignored, which
+    // only widens the range, and an all-non-finite chunk gets an empty range (never matches).
+    const CHUNK: usize = 16;
+    let cell_cols = w.saturating_sub(1);
+    let chunks_per_row = cell_cols.div_ceil(CHUNK);
+    let mut chunk_range: Vec<(f64, f64)> = Vec::with_capacity(h.saturating_sub(1) * chunks_per_row);
+    for r in 0..h.saturating_sub(1) {
+        let row0 = &grid.values[r * w..(r + 1) * w];
+        let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
+        for k in 0..chunks_per_row {
+            let c0 = k * CHUNK;
+            let c1 = (c0 + CHUNK).min(cell_cols);
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for v in row0[c0..=c1].iter().chain(&row1[c0..=c1]) {
+                let v = v.to_f64();
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            chunk_range.push((lo, hi));
+        }
+    }
+
     for &z in levels {
         scratch.clear();
 
@@ -471,7 +497,18 @@ pub(crate) fn march<T: Scalar>(
         for r in 0..h - 1 {
             let row0 = &grid.values[r * w..(r + 1) * w];
             let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
+            let mut skip_until = 0usize;
             for c in 0..w - 1 {
+                if c % CHUNK == 0 {
+                    let (lo, hi) = chunk_range[r * chunks_per_row + c / CHUNK];
+                    if !(lo < z && z <= hi) {
+                        // Skip the whole chunk: c advances via the inner skip below.
+                        skip_until = c + CHUNK;
+                    }
+                }
+                if c < skip_until {
+                    continue;
+                }
                 let tl = row0[c].to_f64();
                 let tr = row0[c + 1].to_f64();
                 let br = row1[c + 1].to_f64();

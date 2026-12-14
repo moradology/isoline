@@ -79,7 +79,13 @@ pub(crate) fn polygonize<T: Scalar>(
         if edges.is_empty() {
             continue;
         }
-        out_adj.clear();
+        // `clear()` is O(capacity); a huge background class would otherwise tax every
+        // later small class.
+        if out_adj.capacity() > 4 * edges.len().max(16) {
+            out_adj = HashMap::new();
+        } else {
+            out_adj.clear();
+        }
         for (idx, &(u, _)) in edges.iter().enumerate() {
             out_adj.entry(u).or_default().push(idx);
         }

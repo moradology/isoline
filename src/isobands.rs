@@ -424,9 +424,53 @@ fn trace_closed_rings(
         budget: &mut Budget,
         rings: &mut Vec<TracedRing>,
     ) -> Result<(), Error> {
-        if world_slice.len() < 3 {
+        // Drop consecutive equal world points and collapse A-B-A out-and-back spikes (which
+        // appear when extreme fills collapse distinct nodes onto one world point), keeping the
+        // grid ring parallel to the world ring.
+        let mut keep: Vec<usize> = Vec::with_capacity(world_slice.len());
+        for i in 0..world_slice.len() {
+            let p = world_slice[i];
+            let n = keep.len();
+            if n >= 1 && world_slice[keep[n - 1]] == p {
+                continue;
+            }
+            if n >= 2 && world_slice[keep[n - 2]] == p {
+                // A-B-A: drop the spike tip B; the first A already stands.
+                keep.pop();
+                continue;
+            }
+            keep.push(i);
+        }
+        // Cyclic wraparound: trim until no duplicate/spike across the seam.
+        loop {
+            let n = keep.len();
+            if n < 3 {
+                break;
+            }
+            let at = |i: usize| world_slice[keep[i]];
+            if at(0) == at(n - 1) {
+                keep.pop();
+            } else if at(1) == at(n - 1) {
+                // Seam spike: last, first, second form A-B-A.
+                keep.remove(0);
+            } else if at(n - 2) == at(0) {
+                keep.pop();
+            } else {
+                break;
+            }
+        }
+        if keep.len() < 3 {
             return Ok(());
         }
+        let world_vec: Vec<[f64; 2]>;
+        let grid_vec: Vec<[f64; 2]>;
+        let (world_slice, grid_slice) = if keep.len() == world_slice.len() {
+            (world_slice, grid_slice)
+        } else {
+            world_vec = keep.iter().map(|&i| world_slice[i]).collect();
+            grid_vec = keep.iter().map(|&i| grid_slice[i]).collect();
+            (&world_vec[..], &grid_vec[..])
+        };
         let (mut g_area2, mut g_noise) = shoelace_2x_with_bound(grid_slice);
         if !(g_area2.is_finite() && g_noise.is_finite() && g_area2.abs() > g_noise) {
             let (exact_area2, exact_sign) = shoelace_2x_exact_f64(grid_slice);
