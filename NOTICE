@@ -1,0 +1,15 @@
+isoline
+Copyright (c) 2026 Nathan Zimmerman
+Licensed under the MIT License (see LICENSE).
+
+Extracted from cogzilla (https://github.com/moradology/cogzilla).
+
+Reference implementation acknowledgement
+----------------------------------------
+The polygonize behavior (4-connected, pixel-edge boundaries) and the
+pixel-center grid convention follow GDAL's GDALPolygonize and
+GDALContourGenerate (GDAL, https://gdal.org, MIT License,
+Copyright (c) the GDAL/OGR project contributors). isoline is an independent
+Rust implementation and contains no GDAL source code. GDAL, via rasterio, is
+used only as a test oracle (oracle/), which is not included in the published
+crate.

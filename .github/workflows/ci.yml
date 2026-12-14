@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
@@ -13,9 +16,11 @@ env:
 
 jobs:
   lint:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -32,13 +37,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [thales, arm64-mini]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
         features:
           - ""
           - --all-features
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -47,9 +54,11 @@ jobs:
       - run: cargo test ${{ matrix.features }}
 
   test-no-default-features:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Includes README doctests (the MVT part of the example is cfg-gated).
@@ -57,9 +66,11 @@ jobs:
       - run: cargo test --no-default-features --features geo-types
 
   msrv:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
@@ -67,9 +78,11 @@ jobs:
       - run: cargo check --all-features
 
   wasm:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -79,9 +92,11 @@ jobs:
       - run: cargo check --target wasm32-unknown-unknown --all-features
 
   docs:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       # Mirrors the docs.rs build (`[package.metadata.docs.rs]`).
@@ -90,9 +105,11 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   package:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Packaged files exclude fuzz/, tests/fixtures/, and CI config
         shell: bash
@@ -103,7 +120,7 @@ jobs:
           cargo package --allow-dirty --no-verify
 
   fuzz-smoke:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: ""
     strategy:
@@ -112,6 +129,8 @@ jobs:
         target: [grid_topology, mvt_geometry]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:

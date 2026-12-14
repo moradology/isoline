@@ -9,15 +9,21 @@ on:
     - cron: "17 5 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
 
 jobs:
   gdal:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # No system GDAL needed: rasterio 1.5.2 wheels bundle GDAL 3.12.2, and uv provisions Python 3.12.
       - uses: astral-sh/setup-uv@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -33,7 +39,7 @@ jobs:
     name: Verify release candidate
     needs: gdal
     if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: thales
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:

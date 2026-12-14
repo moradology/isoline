@@ -9,7 +9,7 @@ description = "Watertight marching-squares contours, nested isobands, GDAL-style
 readme = "README.md"
 keywords = ["gis", "contour", "isoline", "mvt", "raster"]
 categories = ["science::geo", "algorithms", "wasm"]
-include = ["/src/**", "/examples/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+include = ["/src/**", "/examples/**", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
 
 [[example]]
 name = "contours_to_mvt"
