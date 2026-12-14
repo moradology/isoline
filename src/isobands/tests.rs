@@ -670,3 +670,25 @@ fn isoband_vertex_cap_is_exact_on_surviving_output_vertices() {
     }
     assert!(saw_zero && saw_positive);
 }
+
+#[test]
+fn issue_46_immediate_cancellation_reclaims_empty_adj_buckets() {
+    let mut scratch = BandScratch::new();
+    for col in 0..256u32 {
+        let u = TopoVertex::Corner { row: 1, col };
+        let v = TopoVertex::Corner {
+            row: 1,
+            col: col + 1,
+        };
+        let pu = [col as f64, 1.0];
+        let pv = [(col + 1) as f64, 1.0];
+        scratch.push_seg(u, v, pu, pv, pu, pv);
+        scratch.push_seg(v, u, pv, pu, pv, pu);
+    }
+    assert!(scratch.segs.is_empty());
+    assert!(scratch.canceled.is_empty());
+    assert!(
+        scratch.out_adj.is_empty(),
+        "empty adjacency buckets must be removed on cancellation"
+    );
+}

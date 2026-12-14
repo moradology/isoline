@@ -85,6 +85,9 @@ impl BandScratch {
             && let Some(pos) = rev_list.iter().position(|&idx| self.segs[idx].v == u)
         {
             let rev_idx = rev_list.swap_remove(pos);
+            if rev_list.is_empty() {
+                self.out_adj.remove(&v);
+            }
             if rev_idx + 1 == self.segs.len() {
                 // The partner is the newest segment (typically pushed by the same cell): reclaim
                 // it outright so the pair never occupies memory or edge budget.
