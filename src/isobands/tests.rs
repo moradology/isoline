@@ -692,3 +692,19 @@ fn issue_46_immediate_cancellation_reclaims_empty_adj_buckets() {
         "empty adjacency buckets must be removed on cancellation"
     );
 }
+
+#[test]
+fn spike_dedup_filters_world_ring_only_keeping_hole_nesting() {
+    // Extreme fill collapses nodes onto one world point; dedup must not alter the grid ring used
+    // for area sign / nesting (previously: Topology("hole has no enclosing exterior ring")).
+    let grid = NodeGrid::vertices(
+        [0., 0., 1., 3.],
+        2,
+        4,
+        vec![0.0, 0.0, 0.1 + 0.2, 0.0, 1e20, 0.0, 0.0, 0.0],
+    )
+    .unwrap();
+    let bands = grid.isobands(&[0.3, 0.6]).expect("must not fail topology");
+    let polys: usize = bands.iter().map(|b| b.polygons.len()).sum();
+    assert_eq!(polys, 1);
+}
