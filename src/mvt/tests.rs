@@ -1074,3 +1074,68 @@ fn quantization_repair_handles_escaped_holes_and_overlapping_holes() {
     // Union of two 4x4 squares overlapping on a 2x2 square has area 16 + 16 - 4 = 28 -> 2*area = -56.
     assert_eq!(shoelace_2x_i128(holes[0]), -56);
 }
+
+#[test]
+fn in_world_matches_push_in_bbox_for_all_geometry_kinds() {
+    use crate::{ClassPolygons, Contour, Isoband};
+    let bbox = [0.0, 0.0, 10.0, 10.0];
+    let poly = Polygon {
+        exterior: vec![[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
+        holes: vec![vec![
+            [4.0, 4.0],
+            [4.0, 6.0],
+            [6.0, 6.0],
+            [6.0, 4.0],
+            [4.0, 4.0],
+        ]],
+    };
+    let contour = Contour {
+        level: 2.0,
+        lines: vec![vec![[0.0, 0.0], [5.0, 5.0], [10.0, 0.0]]],
+    };
+    let band = Isoband {
+        lower: 0.0,
+        upper: 1.0,
+        polygons: vec![poly.clone()],
+    };
+    let class = ClassPolygons {
+        class: 3,
+        polygons: vec![poly.clone()],
+    };
+
+    let mut expected = Layer::new("l").unwrap();
+    assert!(expected.push_lines_in_bbox(None, &contour.lines, bbox, [("a", Value::from(1))]));
+    assert!(expected.push_polygons_in_bbox(Some(5), &band.polygons, bbox, []));
+    assert!(expected.push_polygons_in_bbox(None, &class.polygons, bbox, []));
+
+    let mut actual = Layer::new("l").unwrap();
+    let mut w = actual.in_world(bbox).unwrap();
+    assert!(w.push(None, &contour, [("a", Value::from(1))]));
+    assert!(w.push(5u64, &band, []));
+    assert!(w.push(None, &class, []));
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn in_world_rejects_bad_bbox_and_reports_clipped_as_false() {
+    use crate::Contour;
+    let mut layer = Layer::new("l").unwrap();
+    for bad in [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [f64::NAN, 0.0, 1.0, 1.0],
+        [0.0, 0.0, f64::INFINITY, 1.0],
+    ] {
+        assert_eq!(layer.in_world(bad).unwrap_err(), MvtError::InvalidBbox);
+    }
+    assert!(!MvtError::InvalidBbox.to_string().is_empty());
+    let mut w = layer.in_world([0.0, 0.0, 1.0, 1.0]).unwrap();
+    let outside = Contour {
+        level: 0.0,
+        lines: vec![vec![[50.0, 50.0], [60.0, 60.0]]],
+    };
+    assert!(!w.push(None, &outside, []));
+    assert!(!w.push(None, &Contour::default(), []));
+    assert!(layer.is_empty());
+}

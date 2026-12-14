@@ -276,3 +276,90 @@ fn coincident_reconstructed_boundaries_are_rejected_across_all_layouts_and_axes(
     assert!(NodeGrid::pixel_centers([0.0, 0.0, 1e-200, 1e-200], 4, 4, vec![0.0; 16]).is_ok());
     assert!(CellGrid::new([0.0, 0.0, f64::from_bits(1), 1.0], 1, 1, &[1.0]).is_ok());
 }
+
+fn node_grid(vals: Vec<f64>, w: usize, h: usize) -> NodeGrid<'static> {
+    NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], w, h, vals).unwrap()
+}
+
+#[test]
+fn levels_every_spans_range_with_absolute_multiples() {
+    let g = node_grid(vec![-0.3, 0.0, 2.1, 4.9], 2, 2);
+    assert_eq!(g.levels_every(2.0).unwrap(), vec![0.0, 2.0, 4.0]);
+    let g = node_grid(vec![-4.0, -1.0, 0.0, 6.0], 2, 2);
+    assert_eq!(
+        g.levels_every(2.0).unwrap(),
+        vec![-4.0, -2.0, 0.0, 2.0, 4.0, 6.0]
+    );
+    // Zero level is +0.0 even when ceil(min / interval) is -0.0.
+    let g = node_grid(vec![-0.5, 0.5, 0.1, 0.2], 2, 2);
+    let lv = g.levels_every(1.0).unwrap();
+    assert_eq!(lv, vec![0.0]);
+    assert!(lv[0].is_sign_positive());
+}
+
+#[test]
+fn levels_every_is_seam_exact_across_overlapping_tiles() {
+    let a = node_grid(vec![0.07, 0.3, 1.1, 2.9], 2, 2);
+    let b = node_grid(vec![0.9, 1.7, 2.2, 5.45], 2, 2);
+    let (la, lb) = (a.levels_every(0.1).unwrap(), b.levels_every(0.1).unwrap());
+    // Every level is exactly `k * interval`, independent of the tile's own range.
+    for l in la.iter().chain(&lb) {
+        let k = (l / 0.1).round();
+        assert_eq!(l.to_bits(), (k * 0.1).to_bits());
+    }
+    // Overlap [0.9, 2.9] is covered by both tiles with bit-identical values.
+    for k in 10..=28 {
+        let want = (f64::from(k) * 0.1).to_bits();
+        assert!(la.iter().any(|l| l.to_bits() == want), "a missing k={k}");
+        assert!(lb.iter().any(|l| l.to_bits() == want), "b missing k={k}");
+    }
+}
+
+#[test]
+fn levels_every_ignores_nonfinite_and_handles_empty() {
+    let g = node_grid(vec![f64::NAN, f64::INFINITY, 1.2, f64::NEG_INFINITY], 2, 2);
+    assert_eq!(g.levels_every(1.0).unwrap(), Vec::<f64>::new());
+    let g = node_grid(vec![f64::NAN; 4], 2, 2);
+    assert!(g.levels_every(1.0).unwrap().is_empty());
+    let g = node_grid(vec![1.2, 1.3, f64::NAN, 1.8], 2, 2);
+    assert!(g.levels_every(10.0).unwrap().is_empty());
+    assert_eq!(g.levels_every(0.5).unwrap(), vec![1.5]);
+}
+
+#[test]
+fn levels_every_rejects_bad_intervals() {
+    let g = node_grid(vec![0.0, 1.0, 2.0, 3.0], 2, 2);
+    for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(g.levels_every(bad), Err(Error::InvalidInterval), "{bad}");
+    }
+    assert!(!Error::InvalidInterval.to_string().is_empty());
+}
+
+#[test]
+fn levels_every_caps_level_count_without_allocating() {
+    let g = node_grid(vec![0.0, 1.0, 2.0, 3.0], 2, 2);
+    for tiny in [1e-300, 1e-5, 5e-324] {
+        assert!(matches!(
+            g.levels_every(tiny),
+            Err(Error::LimitExceeded {
+                resource: crate::Resource::Levels,
+                ..
+            })
+        ));
+    }
+    assert_eq!(g.levels_every(3.0 / 65_000.0).unwrap().len(), 65_001);
+    // Huge magnitudes beyond exact integer enumeration are refused, not duplicated.
+    let g = node_grid(vec![1e300, 1e300, 1e300, 1e300], 2, 2);
+    assert!(g.levels_every(1.0).is_err());
+    let g = node_grid(vec![f64::MAX, -f64::MAX, 0.0, 0.0], 2, 2);
+    assert!(g.levels_every(1e-10).is_err());
+    assert!(g.levels_every(f64::MAX).unwrap().contains(&0.0));
+    assert_eq!(
+        Error::LimitExceeded {
+            resource: crate::Resource::Levels,
+            limit: 3
+        }
+        .to_string(),
+        "level count exceeds cap (3)"
+    );
+}
