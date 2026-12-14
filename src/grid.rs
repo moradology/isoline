@@ -395,7 +395,9 @@ fn axis_is_strictly_monotonic(
     // so `step >= 2 * max_ulp` guarantees strictly distinct adjacent coordinates in O(1).
     let max_abs = lo.abs().max(hi.abs());
     let max_ulp = max_abs - max_abs.next_down();
-    if step >= 2.0 * max_ulp {
+    // For subnormal steps, division can round up enough to reach the snapped
+    // endpoint early, so check the actual coordinates below.
+    if step.is_normal() && step >= 2.0 * max_ulp {
         return true;
     }
     let coord = |i: usize| {
@@ -654,7 +656,7 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
     }
 
     /// Absolute multiples of `interval` that fall within this grid's finite value range,
-    /// ascending, ready for [`Self::contours`] or (as breaks) [`Self::isobands`].
+    /// strictly increasing, ready for [`Self::contours`] or (as breaks) [`Self::isobands`].
     ///
     /// Returns `ceil(min / interval) ..= floor(max / interval)` times `interval`, where `min`
     /// and `max` come from [`Self::finite_min_max`] (`NaN` and infinite nodes are ignored).
@@ -713,10 +715,13 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
         }
         let count = (hi - lo) as usize + 1;
         // `+ 0.0` normalizes `-0.0` so every tile agrees on the zero level bit-for-bit.
-        Ok((0..count)
+        let mut levels: Vec<_> = (0..count)
             .map(|i| (lo + i as f64) * interval + 0.0)
             .filter(|l| l.is_finite())
-            .collect())
+            .collect();
+        // Distinct integer multiples can round to the same f64.
+        levels.dedup();
+        Ok(levels)
     }
 
     /// Marching-squares isolines at each of `levels`, chained into polylines in world
