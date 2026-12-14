@@ -195,17 +195,16 @@ fn checkerboard_contours_fail_during_segment_collection() {
         resource: Resource::Edges,
         limit: 1_000,
     };
-    let vertices = Error::LimitExceeded {
-        resource: Resource::Vertices,
-        limit: 1_000,
-    };
     // Edge cap alone (vertex cap disabled) must trip during collection.
     let only_edges = Limits::UNLIMITED.with_max_edges(1_000);
     assert_eq!(grid.contours_with_limits(&[0.5], only_edges), Err(edges));
-    // The vertex cap also trips early (every segment yields >= 1 vertex).
+    // The derived edge cap also trips before any chains are emitted.
     assert_eq!(
         grid.contours_with_limits(&[0.5], Limits::vertices(1_000)),
-        Err(vertices)
+        Err(Error::LimitExceeded {
+            resource: Resource::Edges,
+            limit: 8_000
+        })
     );
     // Unlimited still succeeds on a small checkerboard.
     let small = NodeGrid::vertices([0.0, 0.0, 8.0, 8.0], 8, 8, checkerboard(8)).unwrap();
@@ -459,4 +458,87 @@ fn threshold_tie_ridges_do_not_emit_degenerate_loops_or_spikes() {
     assert_eq!(ring.first(), ring.last());
     assert!(!ring.windows(3).any(|w| w[0] == w[2]));
     assert_ne!(ring[1], ring[ring.len() - 2]);
+}
+
+#[test]
+fn contour_budget_corner_touch_has_no_output_vertices() {
+    let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    for limits in [
+        Limits::vertices(1),
+        Limits::vertices(0).with_max_edges(usize::MAX),
+    ] {
+        assert_eq!(grid.contours_with_limits(&[1.0], limits), Ok(vec![]));
+    }
+}
+
+#[test]
+fn contour_budget_collapsed_segment_still_costs_an_edge() {
+    // Distinct edge crossings round to the same world coordinate at the high corner.
+    let grid = NodeGrid::vertices([1.0, 1.0, 2.0, 2.0], 2, 2, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    let levels = [1.0_f64.next_down()];
+    assert_eq!(
+        grid.contours_with_limits(&levels, Limits::UNLIMITED),
+        Ok(vec![])
+    );
+    assert_eq!(
+        grid.contours_with_limits(&levels, Limits::UNLIMITED.with_max_edges(0)),
+        Err(Error::LimitExceeded {
+            resource: Resource::Edges,
+            limit: 0
+        })
+    );
+    assert_eq!(
+        grid.contours_with_limits(&levels, Limits::vertices(0).with_max_edges(1)),
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn contour_budget_matches_surviving_vertices() {
+    fn check(n: usize, values: &[f64], levels: &[f64]) {
+        let grid = NodeGrid::vertices([1.0, 1.0, 2.0, 2.0], n, n, values).unwrap();
+        let expected = grid
+            .contours_with_limits(levels, Limits::UNLIMITED)
+            .unwrap();
+        let v: usize = expected.iter().flat_map(|c| &c.lines).map(Vec::len).sum();
+        assert_eq!(
+            grid.contours_with_limits(levels, Limits::vertices(v)),
+            Ok(expected),
+            "{values:?}"
+        );
+        if v > 0 {
+            assert_eq!(
+                grid.contours_with_limits(levels, Limits::vertices(v - 1)),
+                Err(Error::LimitExceeded {
+                    resource: Resource::Vertices,
+                    limit: v - 1
+                }),
+                "{values:?}"
+            );
+        }
+    }
+
+    check(2, &[1., 0., 0., 0.], &[1.]);
+    check(2, &[1., 0., 0., 1.], &[0.5]);
+    check(2, &[0., 1., 0., 1.], &[0.25, 0.75]);
+    // An open line with consecutive crossings that round to the center node.
+    check(
+        3,
+        &[1., 1., 0., 0., 1., 0., 0., 0., 0.],
+        &[1.0_f64.next_down()],
+    );
+    // A closed ring followed by a collapsed ring at the same peak.
+    check(
+        3,
+        &[0., 0., 0., 0., 1., 0., 0., 0., 0.],
+        &[0.5, 1.0_f64.next_down()],
+    );
+    let mut seed = 40_u32;
+    for _ in 0..32 {
+        let values = [(); 36].map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 30) as f64
+        });
+        check(6, &values, &[1., 2., 3.]);
+    }
 }

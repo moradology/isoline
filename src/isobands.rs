@@ -133,7 +133,7 @@ pub(crate) fn march<T: Scalar>(
     }
     let w = grid.width;
     let h = grid.height;
-    let mut budget = Budget::new(limits, false);
+    let mut budget = Budget::new(limits);
 
     let cell_cols = w - 1;
     let cell_rows = h - 1;

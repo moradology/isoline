@@ -25,7 +25,7 @@ pub(crate) fn polygonize<T: Scalar>(
     // Construction guarantees a non-empty grid whose corners (`0..=w`, `0..=h`) fit `i32`.
     let w = grid.width;
     let h = grid.height;
-    let mut budget = Budget::new(limits, false);
+    let mut budget = Budget::new(limits);
 
     // Classify pixels on the fly (no `O(W * H)` side table allocated before the budget is
     // charged): finite in-range values round to their `i64` class, everything else is nodata.
