@@ -648,13 +648,36 @@ fn edges_of(ring: &[[i32; 2]]) -> impl Iterator<Item = ([i32; 2], [i32; 2])> + '
     (0..ring.len()).map(move |i| (ring[i], ring[(i + 1) % ring.len()]))
 }
 
-fn edge_midpoints_2x(ring: &[[i32; 2]]) -> impl Iterator<Item = [i64; 2]> + '_ {
-    edges_of(ring).map(|(a, b)| {
-        [
-            i64::from(a[0]) + i64::from(b[0]),
-            i64::from(a[1]) + i64::from(b[1]),
-        ]
-    })
+/// Doubled-coordinate sample points covering every piece of `ring`'s boundary that can lie on
+/// a different side of the other rings: all vertices, plus the midpoint of every sub-segment
+/// obtained by cutting each edge at the vertices of `others` lying on it.
+///
+/// Given that `ring` neither crosses nor shares a 1D piece with any of `others`, its boundary
+/// only meets them at vertices of either ring, so each sub-segment's open interior lies
+/// strictly inside or strictly outside each of them. Plain edge midpoints are not enough: a
+/// midpoint can coincide with a touching vertex of another ring.
+fn boundary_samples_2x(ring: &[[i32; 2]], others: &[&[[i32; 2]]]) -> Vec<[i64; 2]> {
+    let mut samples = Vec::new();
+    for (a, b) in edges_of(ring) {
+        samples.push([i64::from(a[0]) * 2, i64::from(a[1]) * 2]);
+        let mut cuts = vec![a, b];
+        for other in others {
+            if std::ptr::eq(other.as_ptr(), ring.as_ptr()) {
+                continue;
+            }
+            cuts.extend(other.iter().filter(|&&v| on_closed_segment(v, a, b)));
+        }
+        // All cuts are collinear with `a-b`, so lexicographic order is order along the edge.
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            samples.push([
+                i64::from(w[0][0]) + i64::from(w[1][0]),
+                i64::from(w[0][1]) + i64::from(w[1][1]),
+            ]);
+        }
+    }
+    samples
 }
 
 /// Check that decoded MVT polygon rings (open, exterior followed by its holes) form a valid
@@ -734,25 +757,22 @@ fn mvt_validity_error(rings: &[Vec<[i32; 2]>]) -> Option<String> {
         }
     }
 
-    let vertex_2x = |p: [i32; 2]| [i64::from(p[0]) * 2, i64::from(p[1]) * 2];
     for (pi, poly) in polys.iter().enumerate() {
         let (ext, holes) = (poly[0], &poly[1..]);
         for (hi, hole) in holes.iter().enumerate() {
-            let escaped = hole
-                .iter()
-                .map(|&p| vertex_2x(p))
-                .chain(edge_midpoints_2x(hole))
-                .any(|p| locate_2x(p, ext) == Side::Outside);
-            if escaped || edge_midpoints_2x(hole).all(|p| locate_2x(p, ext) != Side::Inside) {
+            let samples = boundary_samples_2x(hole, &rings);
+            if samples.iter().any(|&p| locate_2x(p, ext) == Side::Outside)
+                || samples.iter().all(|&p| locate_2x(p, ext) != Side::Inside)
+            {
                 return Some(format!("polygon {pi} hole {hi} is not inside its exterior"));
             }
             for (hj, other) in holes.iter().enumerate() {
-                if hi != hj && edge_midpoints_2x(hole).any(|p| locate_2x(p, other) == Side::Inside)
-                {
+                if hi != hj && samples.iter().any(|&p| locate_2x(p, other) == Side::Inside) {
                     return Some(format!("polygon {pi} holes {hi} and {hj} are nested"));
                 }
             }
         }
+        let ext_samples = boundary_samples_2x(ext, &rings);
         for (qi, other) in polys.iter().enumerate() {
             if pi == qi {
                 continue;
@@ -761,7 +781,7 @@ fn mvt_validity_error(rings: &[Vec<[i32; 2]>]) -> Option<String> {
                 locate_2x(p, other[0]) == Side::Inside
                     && other[1..].iter().all(|h| locate_2x(p, h) == Side::Outside)
             };
-            if edge_midpoints_2x(ext).any(in_solid) {
+            if ext_samples.iter().copied().any(in_solid) {
                 return Some(format!(
                     "polygon {pi} overlaps the solid area of polygon {qi}"
                 ));
@@ -868,6 +888,54 @@ fn mvt_validity_oracle_rejects_known_invalid_shapes_70() {
             .unwrap()
             .contains("overlaps the solid area")
     );
+    // Overlapping polygons without any crossing or shared edge, where every edge midpoint of
+    // the square lies on the star's boundary (at its concave vertices) and every edge
+    // midpoint of the star lies outside the square: only the square's vertices and the halves
+    // of its edges are strictly inside the star.
+    let star = ring(&[
+        [0, 0],
+        [4, 2],
+        [8, 0],
+        [6, 4],
+        [8, 8],
+        [4, 6],
+        [0, 8],
+        [2, 4],
+    ]);
+    let square = ring(&[[2, 2], [6, 2], [6, 6], [2, 6]]);
+    for pair in [
+        [star.clone(), square.clone()],
+        [square.clone(), star.clone()],
+    ] {
+        assert!(
+            mvt_validity_error(&pair)
+                .unwrap()
+                .contains("overlaps the solid area"),
+            "got {:?}",
+            mvt_validity_error(&pair)
+        );
+    }
+    // The same square as a hole of the star lies inside it but touches it at four points.
+    let mut square_hole = square.clone();
+    square_hole.reverse();
+    assert!(
+        mvt_validity_error(&[star.clone(), square_hole])
+            .unwrap()
+            .contains("disconnected")
+    );
+    // Sibling holes nested in each other, with the same midpoint-on-boundary contacts.
+    let big = ring(&[[-4, -4], [12, -4], [12, 12], [-4, 12]]);
+    let mut star_hole = star.clone();
+    star_hole.reverse();
+    let mut square_hole = square.clone();
+    square_hole.reverse();
+    for holes in [
+        [star_hole.clone(), square_hole.clone()],
+        [square_hole, star_hole],
+    ] {
+        let rings = [big.clone(), holes[0].clone(), holes[1].clone()];
+        assert!(mvt_validity_error(&rings).unwrap().contains("nested"));
+    }
     let crossing = [shell.clone(), ring(&[[6, 2], [12, 2], [12, 6], [6, 6]])];
     assert!(mvt_validity_error(&crossing).unwrap().contains("cross"));
     // A hole touching its exterior at two points disconnects the interior.
@@ -1052,6 +1120,41 @@ fn mvt_multipolygon_parts_sharing_edge_or_overlapping_are_merged_70() {
     assert_valid_mvt_feature(&rings, "island sharing an edge with the enclosing hole");
     assert_eq!(count_exteriors_holes(&rings), (1, 1), "got {rings:?}");
     assert_eq!(net_area_2x(&rings), 2 * (64 - 16 + 4), "got {rings:?}");
+}
+
+/// Mixed-scale `MultiPolygon`: 800 disjoint unit squares, one distant 100,000-unit square and
+/// two distant rectangles sharing part of an edge. The huge square must not degrade the
+/// search for interacting edges among the tiny ones (a mean-edge-length grid put all 3,200
+/// square edges in one bucket and ran out of its pair budget before reaching the rectangles,
+/// then emitted them unrepaired).
+#[test]
+fn mvt_mixed_scale_multipolygon_with_shared_partial_edge_is_valid_70() {
+    let mut polys: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    for row in 0..20 {
+        for col in 0..40 {
+            let (x, y) = (f64::from(col) * 2.0, f64::from(row) * 2.0);
+            polys.push(vec![rect(x, y, x + 1.0, y + 1.0)]);
+        }
+    }
+    polys.push(vec![rect(100_000.0, 100_000.0, 200_000.0, 200_000.0)]);
+    // Share `x = 1010` for `1005 <= y <= 1010`.
+    polys.push(vec![rect(1000.0, 1000.0, 1010.0, 1010.0)]);
+    polys.push(vec![rect(1010.0, 1005.0, 1020.0, 1015.0)]);
+
+    let rings = decode_mvt_polygon_rings(&encode_polys(&polys, 262_144, 0));
+    assert_valid_mvt_feature(&rings, "mixed-scale multipolygon");
+    // The rectangles are merged into one exterior; nothing else changes and nothing is lost.
+    assert_eq!(count_exteriors_holes(&rings), (802, 0));
+    assert_eq!(
+        net_area_2x(&rings),
+        2 * (800 + 100_000 * 100_000 + 100 + 100)
+    );
+    let merged = rings
+        .iter()
+        .find(|r| r.contains(&[1010, 1005]))
+        .expect("merged rectangle ring");
+    assert_eq!(shoelace_2x_i64(merged), 2 * 200, "got {merged:?}");
+    assert_eq!(merged.len(), 8, "got {merged:?}");
 }
 
 /// Clean features (no touching rings, no overlapping parts) must pass through untouched:
