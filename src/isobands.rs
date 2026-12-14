@@ -438,8 +438,9 @@ fn trace_closed_rings(scratch: &mut BandScratch) -> Vec<TracedRing> {
 
     fn emit_ring(world_slice: &[[f64; 2]], grid_slice: &[[f64; 2]], rings: &mut Vec<TracedRing>) {
         // Drop consecutive equal world points and collapse A-B-A out-and-back spikes (which
-        // appear when extreme fills collapse distinct nodes onto one world point), keeping the
-        // grid ring parallel to the world ring.
+        // Only the emitted world ring is filtered; the grid ring stays unfiltered so area
+        // sign and hole nesting are computed on the true topology.
+        // unfiltered so area sign and hole nesting are computed on the true topology.
         let mut keep: Vec<usize> = Vec::with_capacity(world_slice.len());
         for i in 0..world_slice.len() {
             let p = world_slice[i];
@@ -476,13 +477,11 @@ fn trace_closed_rings(scratch: &mut BandScratch) -> Vec<TracedRing> {
             return;
         }
         let world_vec: Vec<[f64; 2]>;
-        let grid_vec: Vec<[f64; 2]>;
-        let (world_slice, grid_slice) = if keep.len() == world_slice.len() {
-            (world_slice, grid_slice)
+        let world_slice = if keep.len() == world_slice.len() {
+            world_slice
         } else {
             world_vec = keep.iter().map(|&i| world_slice[i]).collect();
-            grid_vec = keep.iter().map(|&i| grid_slice[i]).collect();
-            (&world_vec[..], &grid_vec[..])
+            &world_vec[..]
         };
         let (mut g_area2, mut g_noise) = shoelace_2x_with_bound(grid_slice);
         if !(g_area2.is_finite() && g_noise.is_finite() && g_area2.abs() > g_noise) {
@@ -868,7 +867,7 @@ pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> 
 
     for mut ring in rings {
         debug_assert!(ring.world.len() >= 4 && ring.world.first() == ring.world.last());
-        debug_assert!(ring.grid.len() == ring.world.len() && ring.grid.first() == ring.grid.last());
+        debug_assert!(ring.grid.len() >= 4 && ring.grid.first() == ring.grid.last());
         if ring.area2 > 0.0 {
             let bbox = ring.grid.iter().fold(
                 [
