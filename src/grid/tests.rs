@@ -277,6 +277,20 @@ fn coincident_reconstructed_boundaries_are_rejected_across_all_layouts_and_axes(
     assert!(CellGrid::new([0.0, 0.0, f64::from_bits(1), 1.0], 1, 1, &[1.0]).is_ok());
 }
 
+#[test]
+fn subnormal_steps_check_the_snapped_endpoint() {
+    // Six subnormal units over four intervals rounds the step up to two,
+    // so the penultimate vertex coincides with the snapped endpoint.
+    let values = [0.0; 10];
+    let bbox = [0.0, 0.0, f64::from_bits(6), 1.0];
+    assert!(matches!(
+        NodeGrid::vertices(bbox, 5, 2, &values),
+        Err(GridError::InvalidCellSize { .. })
+    ));
+    let bbox = [0.0, 0.0, f64::from_bits(7), 1.0];
+    assert!(NodeGrid::vertices(bbox, 5, 2, &values).is_ok());
+}
+
 fn node_grid(vals: Vec<f64>, w: usize, h: usize) -> NodeGrid<'static> {
     NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], w, h, vals).unwrap()
 }
@@ -295,6 +309,15 @@ fn levels_every_spans_range_with_absolute_multiples() {
     let lv = g.levels_every(1.0).unwrap();
     assert_eq!(lv, vec![0.0]);
     assert!(lv[0].is_sign_positive());
+}
+
+#[test]
+fn levels_every_deduplicates_rounded_multiples() {
+    // Above 2^53 the spacing is 2, so some multiples of 1.5 round alike.
+    let base = 2.0_f64.powi(53);
+    let values = vec![base + 2.0, base + 4.0, base + 6.0, base + 8.0];
+    let g = node_grid(values.clone(), 2, 2);
+    assert_eq!(g.levels_every(1.5).unwrap(), values);
 }
 
 #[test]
