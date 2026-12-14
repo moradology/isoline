@@ -113,4 +113,4 @@ uv run --no-project --python 3.12 oracle/mvt.py   # MVT decode + topology checks
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+MIT. See [LICENSE](https://github.com/moradology/isoline/blob/main/LICENSE) and [NOTICE](https://github.com/moradology/isoline/blob/main/NOTICE).
