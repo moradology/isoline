@@ -848,20 +848,23 @@ pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> 
     // Sort exteriors ascending by area so each hole matches the tightest enclosing island first.
     exteriors.sort_by(|a, b| a.1.area2.total_cmp(&b.1.area2));
 
+    let index = BboxIndex::new(exteriors.iter().map(|e| e.2).collect());
+    let mut candidates: Vec<usize> = Vec::new();
     for mut hole in holes {
         let [x, y] = interior_point(&hole.grid);
         let min_area2 = -hole.area2 - hole.noise;
-        let owner = exteriors.iter_mut().find(|(_, ext, bbox)| {
-            ext.area2 + ext.noise >= min_area2
-                && x >= bbox[0]
-                && x <= bbox[2]
-                && y >= bbox[1]
-                && y <= bbox[3]
-                && point_in_ring_2d([x, y], &ext.grid)
+        // Candidates are exactly the exteriors whose bbox contains the point; scanning them in
+        // ascending sorted index reproduces the smallest-area-first linear scan.
+        index.query([x, y], &mut candidates);
+        candidates.sort_unstable();
+        let owner = candidates.iter().copied().find(|&i| {
+            let ext = &exteriors[i].1;
+            ext.area2 + ext.noise >= min_area2 && point_in_ring_2d([x, y], &ext.grid)
         });
-        let Some((poly, ..)) = owner else {
+        let Some(owner) = owner else {
             return Err(Error::Topology("hole has no enclosing exterior ring"));
         };
+        let poly = &mut exteriors[owner].0;
         if hole.visible {
             // Reverse to RFC 7946 CW hole in Y-up world coordinates.
             hole.world.reverse();
@@ -874,6 +877,97 @@ pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> 
         .into_iter()
         .filter_map(|(poly, ext, _)| ext.visible.then_some(poly))
         .collect())
+}
+
+/// Static bounding-volume hierarchy over `[min_x, min_y, max_x, max_y]` boxes answering
+/// "which boxes contain this point" in `O(log n + k)` for typical (shallowly nested) inputs.
+struct BboxIndex {
+    boxes: Vec<[f64; 4]>,
+    order: Vec<usize>,
+    nodes: Vec<BvhNode>,
+}
+
+struct BvhNode {
+    bbox: [f64; 4],
+    start: usize,
+    end: usize,
+    /// Child node indices, or `None` for a leaf covering `order[start..end]`.
+    children: Option<(usize, usize)>,
+}
+
+impl BboxIndex {
+    const LEAF: usize = 8;
+
+    fn new(boxes: Vec<[f64; 4]>) -> Self {
+        let mut index = Self {
+            order: (0..boxes.len()).collect(),
+            boxes,
+            nodes: Vec::new(),
+        };
+        if !index.boxes.is_empty() {
+            index.build(0, index.boxes.len());
+        }
+        index
+    }
+
+    fn build(&mut self, start: usize, end: usize) -> usize {
+        let union = self.order[start..end].iter().fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |[a, b, c, d], &i| {
+                let r = self.boxes[i];
+                [a.min(r[0]), b.min(r[1]), c.max(r[2]), d.max(r[3])]
+            },
+        );
+        let id = self.nodes.len();
+        self.nodes.push(BvhNode {
+            bbox: union,
+            start,
+            end,
+            children: None,
+        });
+        if end - start > Self::LEAF {
+            let axis = usize::from(union[3] - union[1] > union[2] - union[0]);
+            let mid = start + (end - start) / 2;
+            let boxes = &self.boxes;
+            let center = |i: usize| boxes[i][axis] + boxes[i][axis + 2];
+            self.order[start..end]
+                .select_nth_unstable_by(mid - start, |&a, &b| center(a).total_cmp(&center(b)));
+            let left = self.build(start, mid);
+            let right = self.build(mid, end);
+            self.nodes[id].children = Some((left, right));
+        }
+        id
+    }
+
+    /// Replace `out` with the indices of every box containing `p` (unordered).
+    fn query(&self, p: [f64; 2], out: &mut Vec<usize>) {
+        out.clear();
+        let contains = |r: &[f64; 4]| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3];
+        let mut stack = Vec::new();
+        if !self.nodes.is_empty() {
+            stack.push(0);
+        }
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            if !contains(&node.bbox) {
+                continue;
+            }
+            match node.children {
+                Some((l, r)) => stack.extend([l, r]),
+                None => out.extend(
+                    self.order[node.start..node.end]
+                        .iter()
+                        .copied()
+                        .filter(|&i| contains(&self.boxes[i])),
+                ),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@
 ///
 /// `> 0` is CW in Y-down screen space, `< 0` is CCW in Y-down screen space.
 #[inline]
-pub fn shoelace_2x_i128(ring: &[[i32; 2]]) -> i128 {
+pub(crate) fn shoelace_2x_i128(ring: &[[i32; 2]]) -> i128 {
     let n = ring.len();
     if n < 3 {
         return 0;
@@ -24,7 +24,8 @@ pub fn shoelace_2x_i128(ring: &[[i32; 2]]) -> i128 {
 
 /// Signed `2 * area` in floating-point coordinates via the shoelace formula.
 #[inline]
-pub fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
+#[cfg(test)]
+pub(crate) fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
     let n = ring.len();
     if n < 3 {
         return 0.0;
@@ -120,7 +121,7 @@ pub(crate) fn shoelace_2x_scaled_f64(ring: &[[f64; 2]]) -> (f64, f64) {
 ///
 /// Normalizes each axis by an exact power of two before multiplying so tiny (e.g. `1e-200`) and
 /// huge (e.g. `1e200`, `[-1e308, 1e308]`) rings neither underflow to zero nor overflow to infinity.
-pub fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
+pub(crate) fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
     let (sum, _) = shoelace_2x_scaled_f64(ring);
     if sum > 0.0 {
         1
@@ -131,45 +132,9 @@ pub fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
     }
 }
 
-/// Signed `2 * area` in integer coordinates via the shoelace formula, accumulated in `i64`.
-///
-/// `> 0` is CW in Y-down screen space (`0..4096`), `< 0` is CCW in Y-down screen space.
-/// For coordinates spanning the full `i32` range, prefer [`shoelace_2x_i128`].
-#[inline]
-pub fn shoelace_2x_i64(ring: &[[i32; 2]]) -> i64 {
-    let n = ring.len();
-    if n < 3 {
-        return 0;
-    }
-    let mut sum = 0i64;
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        sum += i64::from(a[0]) * i64::from(b[1]) - i64::from(b[0]) * i64::from(a[1]);
-    }
-    sum
-}
-
-/// Orient a closed (`first == last`) or open ring for RFC 7946 GeoJSON (Y-up coordinate space):
-/// `is_exterior == true` -> CCW (`area > 0`), `is_exterior == false` (hole) -> CW (`area < 0`).
-pub fn orient_ring_y_up(ring: &mut [[f64; 2]], is_exterior: bool) {
-    if ring.len() < 4 {
-        return;
-    }
-    let open_len = if ring.first() == ring.last() {
-        ring.len() - 1
-    } else {
-        ring.len()
-    };
-    let sign = shoelace_sign_f64(&ring[..open_len]);
-    let flip = if is_exterior { sign < 0 } else { sign > 0 };
-    if flip {
-        ring.reverse();
-    }
-}
-
+/// One half-plane of an axis-aligned clip rectangle.
 #[derive(Clone, Copy)]
-enum ClipEdge {
+pub(crate) enum ClipEdge {
     Left(f64),
     Right(f64),
     Top(f64),
@@ -178,7 +143,7 @@ enum ClipEdge {
 
 impl ClipEdge {
     #[inline]
-    fn inside(self, p: [f64; 2]) -> bool {
+    pub(crate) fn inside(self, p: [f64; 2]) -> bool {
         match self {
             Self::Left(x) => p[0] >= x,
             Self::Right(x) => p[0] <= x,
@@ -188,7 +153,7 @@ impl ClipEdge {
     }
 
     #[inline]
-    fn intersect(self, a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    pub(crate) fn intersect(self, a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
         match self {
             Self::Left(x) | Self::Right(x) => [x, intersect_axis(a[0], a[1], b[0], b[1], x)],
             Self::Top(y) | Self::Bottom(y) => [intersect_axis(a[1], a[0], b[1], b[0], y), y],
@@ -278,41 +243,32 @@ pub(crate) fn intersect_axis(ax: f64, ay: f64, bx: f64, by: f64, x: f64) -> f64 
     y.clamp(ay.min(by), ay.max(by))
 }
 
-/// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`.
-///
-/// Returns an open ring (without duplicate closing vertex), or empty if clipped away.
-pub fn sutherland_hodgman_clip_ring(
-    ring: &[[f64; 2]],
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-) -> Vec<[f64; 2]> {
-    let open_len = if ring.len() >= 2 && ring.first() == ring.last() {
-        ring.len() - 1
-    } else {
-        ring.len()
-    };
-    if open_len < 3 {
-        return Vec::new();
-    }
-    let mut output: Vec<[f64; 2]> = ring[..open_len].to_vec();
+/// Run the 4-edge Sutherland-Hodgman pass on `input` against `rect = [min_x, min_y, max_x, max_y]`,
+/// ping-ponging into `output`. `input` must be an open ring of finite vertices. On return, `input`
+/// holds the clipped open ring (empty if clipped away).
+pub(crate) fn sutherland_hodgman_edges(
+    rect: [f64; 4],
+    input: &mut Vec<[f64; 2]>,
+    output: &mut Vec<[f64; 2]>,
+) {
     for edge in [
-        ClipEdge::Left(min_x),
-        ClipEdge::Right(max_x),
-        ClipEdge::Top(min_y),
-        ClipEdge::Bottom(max_y),
+        ClipEdge::Left(rect[0]),
+        ClipEdge::Right(rect[2]),
+        ClipEdge::Top(rect[1]),
+        ClipEdge::Bottom(rect[3]),
     ] {
-        if output.len() < 3 {
-            return Vec::new();
+        if input.len() < 3 {
+            input.clear();
+            return;
         }
-        let input = std::mem::take(&mut output);
+        output.clear();
         let Some(&last) = input.last() else {
-            return Vec::new();
+            input.clear();
+            return;
         };
         let mut prev = last;
         let mut prev_in = edge.inside(prev);
-        for &curr in &input {
+        for &curr in input.iter() {
             let curr_in = edge.inside(curr);
             if curr_in {
                 if !prev_in {
@@ -325,8 +281,53 @@ pub fn sutherland_hodgman_clip_ring(
             prev = curr;
             prev_in = curr_in;
         }
+        std::mem::swap(input, output);
     }
-    output
+    if input.len() < 3 {
+        input.clear();
+    }
+}
+
+/// Copy the finite vertices of `ring` into `out` as an open ring (closing duplicate removed).
+/// Leaves `out` empty when fewer than 3 finite vertices remain.
+pub(crate) fn load_open_finite_ring(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>) {
+    out.clear();
+    out.extend(
+        ring.iter()
+            .copied()
+            .filter(|p| p[0].is_finite() && p[1].is_finite()),
+    );
+    if out.len() >= 2 && out.first() == out.last() {
+        out.pop();
+    }
+    if out.len() < 3 {
+        out.clear();
+    }
+}
+
+/// Clip a polygon ring to the axis-aligned rectangle `rect = [min_x, min_y, max_x, max_y]` with
+/// the Sutherland-Hodgman algorithm.
+///
+/// Accepts open or closed rings; non-finite (`NaN` / `±inf`) vertices are skipped. Boundary
+/// crossings are computed with exact-scaling arithmetic, so long-span and extreme-magnitude
+/// segments do not overflow or cancel. Returns an open ring (no repeated closing vertex), or an
+/// empty `Vec` if the ring is degenerate or lies entirely outside `rect`.
+///
+/// ```
+/// let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]];
+/// let clipped = isoline::clip_ring(&square, [0.5, 0.5, 1.5, 1.5]);
+/// assert_eq!(clipped.len(), 4);
+/// assert!(isoline::clip_ring(&square, [10.0, 10.0, 20.0, 20.0]).is_empty());
+/// ```
+pub fn clip_ring(ring: &[[f64; 2]], rect: [f64; 4]) -> Vec<[f64; 2]> {
+    let mut input = Vec::with_capacity(ring.len() + 4);
+    load_open_finite_ring(ring, &mut input);
+    if input.is_empty() {
+        return input;
+    }
+    let mut output = Vec::with_capacity(input.capacity());
+    sutherland_hodgman_edges(rect, &mut input, &mut output);
+    input
 }
 
 #[cfg(test)]
@@ -400,35 +401,38 @@ mod tests {
     }
 
     #[test]
-    fn orient_and_clip_ring_helpers() {
-        let mut cw = [[0.0, 0.0], [0.0, 2.0], [2.0, 2.0], [2.0, 0.0], [0.0, 0.0]];
-        orient_ring_y_up(&mut cw, true);
-        assert!(shoelace_2x_f64(&cw) > 0.0);
-        orient_ring_y_up(&mut cw, false);
-        assert!(shoelace_2x_f64(&cw) < 0.0);
-
-        let clipped = sutherland_hodgman_clip_ring(&cw, 0.5, 0.5, 1.5, 1.5);
+    fn clip_ring_basic_and_closed_input() {
+        let cw = [[0.0, 0.0], [0.0, 2.0], [2.0, 2.0], [2.0, 0.0], [0.0, 0.0]];
+        let clipped = clip_ring(&cw, [0.5, 0.5, 1.5, 1.5]);
         assert_eq!(clipped.len(), 4);
         assert!((shoelace_2x_f64(&clipped).abs() - 2.0).abs() < 1e-12);
-
-        let outside = sutherland_hodgman_clip_ring(&cw, 10.0, 10.0, 20.0, 20.0);
-        assert!(outside.is_empty());
-
-        assert_eq!(shoelace_2x_i64(&[[0, 0], [4, 0], [4, 4], [0, 4]]), 32);
+        assert!(clip_ring(&cw, [10.0, 10.0, 20.0, 20.0]).is_empty());
+        assert!(clip_ring(&cw[..2], [0.0, 0.0, 1.0, 1.0]).is_empty());
     }
 
     #[test]
-    fn orient_and_clip_ring_handle_extreme_scales_and_cancellation() {
-        // Extreme scales: orient_ring_y_up must agree with shoelace_sign_f64 at 1e-200 and 1e200.
-        for scale in [1e-200_f64, 1e200_f64] {
-            let mut cw = [[0.0, 0.0], [0.0, scale], [scale, 0.0], [0.0, 0.0]];
-            orient_ring_y_up(&mut cw, true);
-            assert_eq!(shoelace_sign_f64(&cw), 1, "scale={scale:e}");
-        }
+    fn clip_ring_skips_non_finite_vertices() {
+        // A finite vertex followed by NaN must not leak `[x, NaN]` intersections.
+        let ring = [
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [f64::NAN, 1.0],
+            [4.0, 4.0],
+            [f64::INFINITY, f64::NAN],
+            [0.0, 4.0],
+        ];
+        let clipped = clip_ring(&ring, [1.0, 1.0, 3.0, 3.0]);
+        assert_eq!(clipped.len(), 4);
+        assert!(clipped.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+        assert!((shoelace_2x_f64(&clipped).abs() - 8.0).abs() < 1e-12);
+        assert!(clip_ring(&[[f64::NAN, 0.0]; 5], [0.0, 0.0, 1.0, 1.0]).is_empty());
+    }
 
+    #[test]
+    fn clip_ring_handles_extreme_scales_and_cancellation() {
         // Long-span cancellation: diagonal y = x across [-1e20, 1e20] clipped to [-64, 4160].
         let diag = [[-1e20, -1e20], [1e20, -1e20], [1e20, 1e20]];
-        let clipped = sutherland_hodgman_clip_ring(&diag, -64.0, -64.0, 4160.0, 4160.0);
+        let clipped = clip_ring(&diag, [-64.0, -64.0, 4160.0, 4160.0]);
         assert!(clipped.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
         assert!(
             clipped
@@ -439,7 +443,7 @@ mod tests {
 
         // Overflow-free clipping at ±1e308 (no NaN vertices).
         let huge = [[-1e308, -1e308], [1e308, -1e308], [1e308, 1e308]];
-        let clipped_huge = sutherland_hodgman_clip_ring(&huge, -10.0, -10.0, 10.0, 10.0);
+        let clipped_huge = clip_ring(&huge, [-10.0, -10.0, 10.0, 10.0]);
         assert!(!clipped_huge.is_empty());
         assert!(
             clipped_huge
