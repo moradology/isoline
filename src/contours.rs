@@ -360,9 +360,8 @@ impl ContourScratch {
 
 /// March all requested `levels` across `grid` and stitch segments into topological chains.
 ///
-/// Segments are charged against the edge budget (and, since every segment becomes at least
-/// one output vertex, against the vertex cap) as they are collected, so noisy grids fail
-/// before the full segment graph is materialized.
+/// Charge stored segments during collection, including those later canceled. Only
+/// surviving lines and rings count toward the vertex cap, including ring closure.
 pub(crate) fn march<T: Scalar>(
     grid: &Raster<'_, T>,
     levels: &[f64],
@@ -371,7 +370,7 @@ pub(crate) fn march<T: Scalar>(
     check_finite(levels)?;
     let w = grid.width;
     let h = grid.height;
-    let mut budget = Budget::new(limits, true);
+    let mut budget = Budget::new(limits);
 
     let mut scratch = ContourScratch::new();
     let mut out = Vec::new();
@@ -566,21 +565,9 @@ fn emit_closed(
         return Ok(());
     }
     ring.push(ring[0]);
-    budget.charge_vertices(1)?;
+    budget.charge_vertices(ring.len())?;
     chains.push(ring);
     Ok(())
-}
-
-fn emit_open(pts: Vec<[f64; 2]>, chains: &mut Vec<Vec<[f64; 2]>>) {
-    let mut line: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
-    for p in pts {
-        if line.last() != Some(&p) {
-            line.push(p);
-        }
-    }
-    if line.len() >= 2 {
-        chains.push(line);
-    }
 }
 
 /// Walk a directed contour chain starting at `start_idx`, splitting off any revisited
@@ -609,7 +596,6 @@ fn walk_chain(
     let mut prev_g = first.gu;
     let mut cur_g = first.gv;
 
-    budget.charge_vertices(2)?;
     junctions.clear();
 
     while cur_v != start_v {
@@ -645,7 +631,6 @@ fn walk_chain(
             verts.push(cur_v);
             pts.push(ns.pv);
             g_pts.push(ns.gv);
-            budget.charge_vertices(1)?;
         }
     }
 
@@ -653,7 +638,11 @@ fn walk_chain(
         emit_closed(&pts, budget, chains)?;
         Ok(false)
     } else {
-        emit_open(pts, chains);
+        pts.dedup();
+        if pts.len() >= 2 {
+            budget.charge_vertices(pts.len())?;
+            chains.push(pts);
+        }
         Ok(true)
     }
 }

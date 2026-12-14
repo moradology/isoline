@@ -87,18 +87,14 @@ pub(crate) struct Budget {
     edges: usize,
     vertices: usize,
     limits: Limits,
-    /// Whether every collected edge is guaranteed to become at least one output vertex, in
-    /// which case exceeding the vertex cap while collecting edges is a certain (early) failure.
-    edges_are_vertices: bool,
 }
 
 impl Budget {
-    pub(crate) fn new(limits: Limits, edges_are_vertices: bool) -> Self {
+    pub(crate) fn new(limits: Limits) -> Self {
         Self {
             edges: 0,
             vertices: 0,
             limits,
-            edges_are_vertices,
         }
     }
 
@@ -112,9 +108,6 @@ impl Budget {
         self.edges = self.edges.saturating_add(n);
         if self.edges > self.limits.max_edges {
             return Err(Self::exceeded(Resource::Edges, self.limits.max_edges));
-        }
-        if self.edges_are_vertices && self.edges > self.limits.max_vertices {
-            return Err(Self::exceeded(Resource::Vertices, self.limits.max_vertices));
         }
         Ok(())
     }
@@ -147,7 +140,7 @@ mod tests {
 
     #[test]
     fn budget_reports_the_exhausted_resource() {
-        let mut b = Budget::new(Limits::vertices(2).with_max_edges(3), false);
+        let mut b = Budget::new(Limits::vertices(2).with_max_edges(3));
         assert!(b.charge_edges(3).is_ok());
         assert_eq!(
             b.charge_edges(1),
@@ -164,17 +157,8 @@ mod tests {
                 limit: 2
             })
         );
-        // When edges are vertices, the vertex cap also bounds edge collection.
-        let mut b = Budget::new(Limits::vertices(2), true);
-        assert_eq!(
-            b.charge_edges(3),
-            Err(Error::LimitExceeded {
-                resource: Resource::Vertices,
-                limit: 2
-            })
-        );
         // Zero caps are real caps, not "unlimited".
-        let mut b = Budget::new(Limits::vertices(0), false);
+        let mut b = Budget::new(Limits::vertices(0));
         assert!(b.charge_vertices(0).is_ok());
         assert!(b.charge_vertices(1).is_err());
     }
