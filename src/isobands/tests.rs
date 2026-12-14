@@ -104,8 +104,21 @@ fn checkerboard_isobands_fail_during_segment_collection() {
             limit: 1_000
         })
     );
+    // `Limits::vertices` derives an edge budget (`8 * max`), which bounds collection memory
+    // before any output vertex exists.
     assert_eq!(
         grid.isobands_with_limits(&[0.5, 2.0], Limits::vertices(1_000)),
+        Err(Error::LimitExceeded {
+            resource: Resource::Edges,
+            limit: 8_000
+        })
+    );
+    // With the edge cap lifted, the vertex cap still trips on the surviving output rings.
+    assert_eq!(
+        grid.isobands_with_limits(
+            &[0.5, 2.0],
+            Limits::vertices(1_000).with_max_edges(usize::MAX)
+        ),
         Err(Error::LimitExceeded {
             resource: Resource::Vertices,
             limit: 1_000
@@ -478,4 +491,182 @@ fn extreme_fill_has_no_duplicate_vertices_or_spikes() {
             }
         }
     }
+}
+
+/// Total output vertices (closing vertex included) across every ring of every band.
+fn output_vertices(bands: &[Isoband]) -> usize {
+    bands
+        .iter()
+        .flat_map(|b| &b.polygons)
+        .map(|p| p.exterior.len() + p.holes.iter().map(Vec::len).sum::<usize>())
+        .sum()
+}
+
+fn total_area(bands: &[Isoband]) -> f64 {
+    bands
+        .iter()
+        .flat_map(|b| &b.polygons)
+        .map(|p| {
+            shoelace_2x_f64(&p.exterior).abs()
+                - p.holes
+                    .iter()
+                    .map(|h| shoelace_2x_f64(h).abs())
+                    .sum::<f64>()
+        })
+        .sum::<f64>()
+        / 2.0
+}
+
+#[test]
+fn issue_46_canceled_antiparallel_ties_do_not_consume_vertex_budget() {
+    let grid =
+        NodeGrid::vertices([0.0, 0.0, 2.0, 1.0], 3, 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    for max in [0, 1] {
+        let bands = grid
+            .isobands_with_limits(&[1.0, 2.0], Limits::vertices(max))
+            .unwrap();
+        assert_eq!(output_vertices(&bands), 0);
+    }
+}
+
+#[test]
+fn issue_46_canceled_ties_still_charge_the_edge_budget() {
+    // A tie column shared by two cells: each half-edge is cancelled by its partner from the
+    // neighbouring cell, so the earlier half stays stored until ring assembly. No vertex is
+    // output, but the stored segments are real memory and must still hit the edge cap.
+    let grid =
+        NodeGrid::vertices([0.0, 0.0, 2.0, 1.0], 3, 2, &[0.0, 1.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
+    let breaks = [1.0, 2.0];
+    let unlimited = grid
+        .isobands_with_limits(&breaks, Limits::UNLIMITED)
+        .unwrap();
+    assert_eq!(output_vertices(&unlimited), 0);
+    let only_vertices = Limits::vertices(0).with_max_edges(usize::MAX);
+    assert_eq!(
+        output_vertices(&grid.isobands_with_limits(&breaks, only_vertices).unwrap()),
+        0
+    );
+    let edge_err = |limit| Error::LimitExceeded {
+        resource: Resource::Edges,
+        limit,
+    };
+    assert_eq!(
+        grid.isobands_with_limits(&breaks, Limits::vertices(0)),
+        Err(edge_err(0))
+    );
+    let mut first_ok = None;
+    for cap in 0..64 {
+        match grid.isobands_with_limits(&breaks, Limits::UNLIMITED.with_max_edges(cap)) {
+            Ok(bands) => {
+                assert_eq!(bands, unlimited);
+                first_ok.get_or_insert(cap);
+            }
+            Err(e) => {
+                assert_eq!(e, edge_err(cap));
+                assert!(first_ok.is_none(), "edge cap must be monotone");
+            }
+        }
+    }
+    assert!(first_ok.unwrap() > 0);
+}
+
+#[test]
+fn isoband_vertex_cap_is_exact_on_surviving_output_vertices() {
+    let lcg = |seed: u64, n: usize, levels: u64| -> Vec<f64> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((x >> 33) % levels) as f64
+            })
+            .collect()
+    };
+    let mut cases: Vec<(NodeGrid<'static, f64>, Vec<f64>)> = vec![
+        // #46: everything cancels.
+        (
+            NodeGrid::vertices(
+                [0.0, 0.0, 2.0, 1.0],
+                3,
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            vec![1.0, 2.0],
+        ),
+        // Tie column cancelled across cells (segments stored, nothing output).
+        (
+            NodeGrid::vertices(
+                [0.0, 0.0, 2.0, 1.0],
+                3,
+                2,
+                vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            )
+            .unwrap(),
+            vec![0.0, 1.0, 2.0],
+        ),
+        // Canceled border tie alongside a surviving triangle.
+        (
+            NodeGrid::vertices(
+                [0.0, 0.0, 2.0, 1.0],
+                3,
+                2,
+                vec![1.0, 1.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            vec![0.0, 1.0, 2.0],
+        ),
+        // Plateau with a dip (band with a hole) and integer threshold ties.
+        (
+            NodeGrid::vertices(
+                [0.0, 0.0, 4.0, 4.0],
+                5,
+                5,
+                vec![
+                    2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 2.0, 2.0, 1.0, 0.0, 1.0, 2.0, 2.0,
+                    1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0,
+                ],
+            )
+            .unwrap(),
+            vec![0.0, 0.5, 1.0, 2.0, 3.0],
+        ),
+    ];
+    for seed in 0..12u64 {
+        let (w, h) = (3 + (seed as usize % 5), 3 + (seed as usize % 4));
+        let vals = lcg(seed, w * h, 3 + seed % 3);
+        let breaks = vec![0.0, 1.0, 2.0, 3.0, 5.0];
+        cases.push((
+            NodeGrid::vertices([0.0, 0.0, w as f64, h as f64], w, h, vals).unwrap(),
+            breaks,
+        ));
+    }
+
+    let mut saw_zero = false;
+    let mut saw_positive = false;
+    for (i, (grid, breaks)) in cases.iter().enumerate() {
+        let unlimited = grid
+            .isobands_with_limits(breaks, Limits::UNLIMITED)
+            .unwrap();
+        let v = output_vertices(&unlimited);
+        let at_cap = grid
+            .isobands_with_limits(breaks, Limits::vertices(v))
+            .unwrap_or_else(|e| panic!("case {i}: vertices({v}) failed: {e}"));
+        assert_eq!(at_cap, unlimited, "case {i}");
+        assert_eq!(total_area(&at_cap), total_area(&unlimited), "case {i}");
+        if v == 0 {
+            saw_zero = true;
+        } else {
+            saw_positive = true;
+            assert_eq!(
+                grid.isobands_with_limits(breaks, Limits::vertices(v - 1)),
+                Err(Error::LimitExceeded {
+                    resource: Resource::Vertices,
+                    limit: v - 1
+                }),
+                "case {i}: V = {v}"
+            );
+        }
+    }
+    assert!(saw_zero && saw_positive);
 }
