@@ -653,6 +653,72 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
         self.raster.finite_min_max()
     }
 
+    /// Absolute multiples of `interval` that fall within this grid's finite value range,
+    /// ascending, ready for [`Self::contours`] or (as breaks) [`Self::isobands`].
+    ///
+    /// Returns `ceil(min / interval) ..= floor(max / interval)` times `interval`, where `min`
+    /// and `max` come from [`Self::finite_min_max`] (`NaN` and infinite nodes are ignored).
+    /// The result is empty if the grid has no finite value or no multiple lies in range.
+    ///
+    /// # Why an interval and not a count
+    ///
+    /// Each level is computed independently as `k as f64 * interval` for an integer `k`, so
+    /// it depends only on `interval` and `k`, never on this grid's range. Two adjacent tiles
+    /// with different value ranges therefore produce **bit-identical** levels wherever their
+    /// ranges overlap, and contours extracted at those levels meet exactly along the shared
+    /// seam. A count-based scheme ("N evenly spaced levels between min and max") derives
+    /// levels from each tile's own range, so neighbours would disagree and seams would
+    /// break.
+    ///
+    /// ```
+    /// use isoline::NodeGrid;
+    ///
+    /// let g = NodeGrid::vertices([0.0, 0.0, 1.0, 1.0], 2, 2, vec![0.3, f64::NAN, 2.1, 4.9])?;
+    /// assert_eq!(g.levels_every(2.0)?, vec![2.0, 4.0]);
+    /// let contours = g.contours(&g.levels_every(2.0)?)?;
+    /// assert!(contours.len() <= 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInterval`] unless `interval` is finite and `> 0`, and
+    /// [`Error::LimitExceeded`] with [`Resource::Levels`](crate::Resource::Levels) if more
+    /// than 65 536 levels would be produced or the multiples are too large to enumerate
+    /// exactly (`|k| > 2^53`). Nothing is allocated before this check, so a tiny interval
+    /// cannot exhaust memory.
+    pub fn levels_every(&self, interval: f64) -> Result<Vec<f64>, Error> {
+        /// Maximum levels one call may generate.
+        const MAX_LEVELS: f64 = 65_536.0;
+        /// Largest `|k|` for which consecutive integers are exactly representable.
+        const MAX_EXACT_K: f64 = 9_007_199_254_740_992.0;
+        if !(interval.is_finite() && interval > 0.0) {
+            return Err(Error::InvalidInterval);
+        }
+        let Some((min, max)) = self.finite_min_max() else {
+            return Ok(Vec::new());
+        };
+        let lo = (min / interval).ceil();
+        let hi = (max / interval).floor();
+        if hi < lo {
+            return Ok(Vec::new());
+        }
+        // `!(x <= cap)` also rejects NaN/inf from overflowing quotients.
+        let exceeded = Error::LimitExceeded {
+            resource: crate::Resource::Levels,
+            limit: MAX_LEVELS as usize,
+        };
+        if !(lo.abs() <= MAX_EXACT_K && hi.abs() <= MAX_EXACT_K && hi - lo < MAX_LEVELS) {
+            return Err(exceeded);
+        }
+        let count = (hi - lo) as usize + 1;
+        // `+ 0.0` normalizes `-0.0` so every tile agrees on the zero level bit-for-bit.
+        Ok((0..count)
+            .map(|i| (lo + i as f64) * interval + 0.0)
+            .filter(|l| l.is_finite())
+            .collect())
+    }
+
     /// Marching-squares isolines at each of `levels`, chained into polylines in world
     /// coordinates, using [`Limits::default()`].
     ///

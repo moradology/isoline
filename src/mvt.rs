@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::geom::shoelace_2x_i128;
 use crate::varint::{encode_varint_u32, encode_varint_u64};
-use crate::{Bbox, Polygon};
+use crate::{Bbox, ClassPolygons, Contour, Isoband, Polygon};
 
 /// Default layer extent used by [`Layer::new`] (`[0, 4096]` tile units).
 pub const DEFAULT_EXTENT: u32 = 4096;
@@ -67,8 +67,8 @@ const WIRE_64BIT: u32 = 1;
 const WIRE_LEN: u32 = 2;
 const WIRE_32BIT: u32 = 5;
 
-/// Error returned by [`Layer::new`], [`Layer::with_extent`], [`encode_tile`], and
-/// [`encode_tile_into`].
+/// Error returned by [`Layer::new`], [`Layer::with_extent`], [`Layer::in_world`],
+/// [`encode_tile`], and [`encode_tile_into`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MvtError {
@@ -86,6 +86,8 @@ pub enum MvtError {
         /// The repeated name.
         name: String,
     },
+    /// A world `bbox` is non-finite or has zero/negative width or height.
+    InvalidBbox,
 }
 
 impl std::fmt::Display for MvtError {
@@ -96,6 +98,9 @@ impl std::fmt::Display for MvtError {
                 "MVT extent {extent} with buffer {buffer} must be nonzero and extent + buffer <= {MAX_COORD}"
             ),
             Self::EmptyLayerName => f.write_str("MVT layer name must not be empty"),
+            Self::InvalidBbox => {
+                f.write_str("MVT world bbox must be finite with max_x > min_x and max_y > min_y")
+            }
             Self::DuplicateLayerName { name } => {
                 write!(f, "MVT tile contains more than one layer named {name:?}")
             }
@@ -285,7 +290,7 @@ pub(crate) struct Feature {
 }
 
 /// Single-axis affine map from world coordinate to tile coordinate `[0, ext]`.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum AxisMap {
     /// Fast path: `span = hi - lo` is finite and `scale = ext / span` is finite and normal.
     Scale { origin: f64, scale: f64 },
@@ -407,8 +412,8 @@ fn shift_world_bound(base: f64, lo: f64, hi: f64, frac: f64) -> f64 {
 
 /// Affine transform from north-up world coordinates (`Bbox`) to Y-down MVT tile coordinates
 /// (`[0, extent] x [0, extent]`).
-#[derive(Clone, Copy)]
-struct WorldToTile {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorldToTile {
     bbox: Bbox,
     ext: f64,
     x: AxisMap,
@@ -568,6 +573,99 @@ pub struct Layer {
     value_index: HashMap<ValueKey, u32>,
 }
 
+mod private {
+    use super::{GeomType, WorldToTile};
+
+    /// Encoding parameters; opaque so the sealed trait exposes no crate-private types.
+    #[derive(Debug)]
+    pub struct Ctx {
+        pub(crate) extent: u32,
+        pub(crate) buffer: i32,
+        pub(crate) xform: WorldToTile,
+    }
+
+    /// Encoded feature geometry.
+    #[derive(Debug)]
+    pub struct Encoded(pub(crate) GeomType, pub(crate) Vec<u32>);
+
+    /// Seals [`Geometry`](super::Geometry); also carries its encoding hook.
+    pub trait Sealed {
+        fn encode(&self, ctx: &Ctx) -> Encoded;
+    }
+}
+
+/// Extractor output that [`WorldLayer::push`] can encode as one MVT feature.
+///
+/// Implemented for [`Contour`] (linestrings), [`Isoband`] and [`ClassPolygons`]
+/// (polygons). Sealed: it cannot be implemented outside this crate.
+pub trait Geometry: private::Sealed {}
+
+impl private::Sealed for Contour {
+    fn encode(&self, c: &private::Ctx) -> private::Encoded {
+        let g = encode_lines_with(&self.lines, c.extent, c.buffer, Some(c.xform));
+        private::Encoded(GeomType::LineString, g)
+    }
+}
+impl Geometry for Contour {}
+
+impl private::Sealed for Isoband {
+    fn encode(&self, c: &private::Ctx) -> private::Encoded {
+        let g = encode_polygons_with(&self.polygons, c.extent, c.buffer, Some(c.xform));
+        private::Encoded(GeomType::Polygon, g)
+    }
+}
+impl Geometry for Isoband {}
+
+impl private::Sealed for ClassPolygons {
+    fn encode(&self, c: &private::Ctx) -> private::Encoded {
+        let g = encode_polygons_with(&self.polygons, c.extent, c.buffer, Some(c.xform));
+        private::Encoded(GeomType::Polygon, g)
+    }
+}
+impl Geometry for ClassPolygons {}
+
+/// A [`Layer`] borrowed together with a validated world `bbox`; see [`Layer::in_world`].
+#[derive(Debug)]
+pub struct WorldLayer<'a> {
+    layer: &'a mut Layer,
+    xform: WorldToTile,
+}
+
+impl WorldLayer<'_> {
+    /// Append `geom` as one feature, mapping its north-up world coordinates through the
+    /// layer's `bbox` into tile space (clipped, quantized and oriented like
+    /// [`Layer::push_polygons_in_bbox`]).
+    ///
+    /// Returns `false` (and writes nothing) only if no geometry survives clipping. If a
+    /// property key repeats, the last value wins.
+    ///
+    /// ```
+    /// use isoline::{Contour, mvt::Layer};
+    ///
+    /// let mut layer = Layer::new("c")?;
+    /// let mut world = layer.in_world([0.0, 0.0, 10.0, 10.0])?;
+    /// let c = Contour { level: 1.0, lines: vec![vec![[1.0, 1.0], [9.0, 9.0]]] };
+    /// assert!(world.push(None, &c, []));
+    /// let far = Contour { level: 1.0, lines: vec![vec![[1e6, 1e6], [2e6, 2e6]]] };
+    /// assert!(!world.push(Some(7), &far, []));
+    /// # Ok::<(), isoline::mvt::MvtError>(())
+    /// ```
+    pub fn push<'p>(
+        &mut self,
+        id: impl Into<Option<u64>>,
+        geom: &(impl Geometry + ?Sized),
+        props: impl IntoIterator<Item = (&'p str, Value)>,
+    ) -> bool {
+        let ctx = private::Ctx {
+            extent: self.layer.extent,
+            buffer: self.layer.buffer_i32(),
+            xform: self.xform,
+        };
+        let private::Encoded(ty, geometry) = private::Sealed::encode(geom, &ctx);
+        self.layer.push_feature(id.into(), ty, geometry, props)
+    }
+}
+
 impl Layer {
     /// Empty layer with extent [`DEFAULT_EXTENT`] and buffer [`DEFAULT_BUFFER`].
     ///
@@ -712,6 +810,37 @@ impl Layer {
         };
         let geom = encode_polygons_with(polygons, self.extent, self.buffer_i32(), Some(xform));
         self.push_feature(id, GeomType::Polygon, geom, props)
+    }
+
+    /// Borrow this layer as a [`WorldLayer`] that maps north-up world coordinates inside
+    /// `bbox` onto tile space, validating `bbox` once.
+    ///
+    /// Prefer this over [`Self::push_lines_in_bbox`] / [`Self::push_polygons_in_bbox`] when
+    /// pushing extractor output ([`Contour`], [`Isoband`], [`ClassPolygons`]) for one tile.
+    ///
+    /// # Errors
+    ///
+    /// [`MvtError::InvalidBbox`] if `bbox` is non-finite or has zero or negative width or
+    /// height.
+    ///
+    /// ```
+    /// use isoline::NodeGrid;
+    /// use isoline::mvt::{Layer, Value, encode_tile};
+    ///
+    /// let bbox = [0.0, 0.0, 1.0, 1.0];
+    /// let grid = NodeGrid::vertices(bbox, 3, 3, vec![0.0, 1.0, 2.0, 1.0, 2.0, 3.0, 2.0, 3.0, 4.0])?;
+    /// let mut layer = Layer::new("contours")?;
+    /// let mut world = layer.in_world(bbox)?;
+    /// for c in grid.contours(&grid.levels_every(1.0)?)? {
+    ///     world.push(None, &c, [("level", Value::from(c.level))]);
+    /// }
+    /// let _tile = encode_tile(&[layer])?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn in_world(&mut self, bbox: impl Into<Bbox>) -> Result<WorldLayer<'_>, MvtError> {
+        let xform =
+            WorldToTile::from_bbox(bbox.into(), self.extent).ok_or(MvtError::InvalidBbox)?;
+        Ok(WorldLayer { layer: self, xform })
     }
 
     #[inline]
