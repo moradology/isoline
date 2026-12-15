@@ -22,23 +22,32 @@ pub(crate) fn polygonize<T: Scalar>(
     grid: &Raster<'_, T>,
     limits: Limits,
 ) -> Result<Vec<ClassPolygons>, Error> {
-    // Construction guarantees a non-empty grid whose corners (`0..=w`, `0..=h`) fit `i32`.
+    let mut budget = Budget::new(limits);
+    let mut by_class = Edges::new();
+    collect(grid, 0..grid.height, 0, &mut by_class, &mut budget)?;
+    finish(grid, by_class, &mut budget)
+}
+pub(crate) type Edges = BTreeMap<i64, Vec<([u32; 2], [u32; 2])>>;
+pub(crate) fn collect<T: Scalar>(
+    grid: &Raster<'_, T>,
+    rows: std::ops::Range<usize>,
+    offset: usize,
+    by_class: &mut Edges,
+    budget: &mut Budget,
+) -> Result<(), Error> {
     let w = grid.width;
     let h = grid.height;
-    let mut budget = Budget::new(limits);
-
     // Classify pixels on the fly (no `O(W * H)` side table allocated before the budget is
     // charged): finite in-range values round to their `i64` class, everything else is nodata.
     let class_at = |i: usize| -> Option<i64> {
-        let v = grid.sample(i);
+        let v = grid.sample(i - offset * w);
         (v.is_finite() && v >= (i64::MIN as f64) && v < -(i64::MIN as f64))
             .then(|| v.round() as i64)
     };
 
     // Collect directed CW pixel-corner edges per discrete class in one O(W * H) pass.
-    type DirectedPixelEdge = ([u32; 2], [u32; 2]);
-    let mut by_class: BTreeMap<i64, Vec<DirectedPixelEdge>> = BTreeMap::new();
-    for r in 0..h {
+
+    for r in rows {
         let rr = r as u32;
         for c in 0..w {
             let Some(cls) = class_at(r * w + c) else {
@@ -67,6 +76,13 @@ pub(crate) fn polygonize<T: Scalar>(
         }
     }
 
+    Ok(())
+}
+pub(crate) fn finish<T: Scalar>(
+    grid: &Raster<'_, T>,
+    by_class: Edges,
+    budget: &mut Budget,
+) -> Result<Vec<ClassPolygons>, Error> {
     let mut out = Vec::with_capacity(by_class.len());
     let mut out_adj: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
     let mut visited: Vec<bool> = Vec::new();
