@@ -312,6 +312,38 @@ fn levels_every_spans_range_with_absolute_multiples() {
 }
 
 #[test]
+fn levels_every_excludes_products_rounded_outside_the_range() {
+    // Both divisions round to integers, but 3 * 0.3 < 0.9 and 17 * 0.1 > 1.7.
+    for (min, max, interval) in [
+        (0.9, 1.0, 0.3),
+        (1.65, 1.7, 0.1),
+        (-1.0, -0.9, 0.3),
+        (-1.7, -1.65, 0.1),
+    ] {
+        let g = node_grid(vec![min, max, min, max], 2, 2);
+        assert_eq!(g.levels_every(interval).unwrap(), [], "[{min}, {max}]");
+    }
+
+    // The same rounded products lie just inside these bounds.
+    let g = node_grid(vec![-0.9, -0.1, 0.1, 0.9], 2, 2);
+    assert_eq!(
+        g.levels_every(0.3).unwrap(),
+        [-3.0 * 0.3, -0.6, -0.3, 0.0, 0.3, 0.6, 3.0 * 0.3]
+    );
+}
+
+#[test]
+fn levels_every_counts_only_in_range_products_toward_the_limit() {
+    // The valid indices are 4 through 65_539 inclusive.
+    let g = node_grid(vec![0.9, 1.0, 2.0, 19_661.7], 2, 2);
+    let levels = g.levels_every(0.3).unwrap();
+    assert_eq!(levels.len(), 65_536);
+    assert_eq!(levels[0], 1.2);
+    assert_eq!(levels[65_535], 19_661.7);
+    assert!(levels.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
 fn levels_every_keeps_decimal_upper_endpoint() {
     let g = NodeGrid::vertices([0., 0., 1., 1.], 2, 2, vec![4.2, 4.3, 4.2, 4.3]).unwrap();
     assert_eq!(g.levels_every(0.1).unwrap(), [4.2, 4.3]);

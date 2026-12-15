@@ -719,8 +719,8 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
     /// Absolute multiples of `interval` that fall within this grid's finite value range,
     /// strictly increasing, ready for [`Self::contours`] or (as breaks) [`Self::isobands`].
     ///
-    /// Returns `ceil(min / interval) ..= floor(max / interval)` times `interval`, where `min`
-    /// and `max` come from [`Self::finite_min_max`] (`NaN` and infinite nodes are ignored).
+    /// The rounded product `k as f64 * interval` must lie within the inclusive bounds
+    /// from [`Self::finite_min_max`] (`NaN` and infinite nodes are ignored).
     /// The result is empty if the grid has no finite value or no multiple lies in range.
     ///
     /// # Why an interval and not a count
@@ -771,11 +771,17 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
         if !(lo.abs() <= MAX_EXACT_K && hi.abs() <= MAX_EXACT_K) {
             return Err(exceeded);
         }
-        // Division can round past an integer whose product lands on the endpoint.
-        if lo > -MAX_EXACT_K && (lo - 1.0) * interval >= min {
+        // Division can round onto an integer whose product is outside the range,
+        // or past one whose product lands on the endpoint. Products are monotone,
+        // so correct both ends before applying the level limit.
+        if lo * interval < min {
+            lo += 1.0;
+        } else if lo > -MAX_EXACT_K && (lo - 1.0) * interval >= min {
             lo -= 1.0;
         }
-        if hi < MAX_EXACT_K && (hi + 1.0) * interval <= max {
+        if hi * interval > max {
+            hi -= 1.0;
+        } else if hi < MAX_EXACT_K && (hi + 1.0) * interval <= max {
             hi += 1.0;
         }
         if hi < lo {
@@ -788,7 +794,7 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
         // `+ 0.0` normalizes `-0.0` so every tile agrees on the zero level bit-for-bit.
         let mut levels: Vec<_> = (0..count)
             .map(|i| (lo + i as f64) * interval + 0.0)
-            .filter(|l| l.is_finite())
+            .filter(|l| (min..=max).contains(l))
             .collect();
         // Distinct integer multiples can round to the same f64.
         levels.dedup();
