@@ -124,12 +124,32 @@ pub(crate) fn march<T: Scalar>(
     breaks: &[f64],
     limits: Limits,
 ) -> Result<Vec<Isoband>, Error> {
+    let mut out: Vec<Isoband> = Vec::new();
+    visit(grid, breaks, limits, |lower, upper, polygon| {
+        if out.last().is_none_or(|band| band.lower != lower) {
+            out.push(Isoband {
+                lower,
+                upper,
+                polygons: Vec::new(),
+            });
+        }
+        out.last_mut().unwrap().polygons.push(polygon);
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn visit<T: Scalar>(
+    grid: &Raster<'_, T>,
+    breaks: &[f64],
+    limits: Limits,
+    mut emit: impl FnMut(f64, f64, Polygon),
+) -> Result<(), Error> {
     check_finite(breaks)?;
     if let Some(i) = breaks.windows(2).position(|pair| pair[0] >= pair[1]) {
         return Err(Error::UnsortedBreaks { index: i + 1 });
     }
     if breaks.len() < 2 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let w = grid.width;
     let h = grid.height;
@@ -139,18 +159,12 @@ pub(crate) fn march<T: Scalar>(
     let cell_rows = h - 1;
     let mut cell_valid = vec![false; cell_cols * cell_rows];
     for r in 0..cell_rows {
-        let row0 = &grid.values[r * w..(r + 1) * w];
-        let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
         for c in 0..cell_cols {
-            cell_valid[r * cell_cols + c] = row0[c].to_f64().is_finite()
-                && row0[c + 1].to_f64().is_finite()
-                && row1[c + 1].to_f64().is_finite()
-                && row1[c].to_f64().is_finite();
+            cell_valid[r * cell_cols + c] = grid.corners(r * w + c).into_iter().all(f64::is_finite);
         }
     }
 
     let mut scratch = BandScratch::new();
-    let mut out = Vec::new();
 
     for pair in breaks.windows(2) {
         let [lo, hi] = [pair[0], pair[1]];
@@ -391,23 +405,16 @@ pub(crate) fn march<T: Scalar>(
         }
 
         let rings = trace_closed_rings(&mut scratch);
-        let polygons = nest_rings(rings)?;
-        for poly in &polygons {
+        for poly in nested_polygons(rings)? {
             budget.charge_vertices(poly.exterior.len())?;
             for hole in &poly.holes {
                 budget.charge_vertices(hole.len())?;
             }
-        }
-        if !polygons.is_empty() {
-            out.push(Isoband {
-                lower: lo,
-                upper: hi,
-                polygons,
-            });
+            emit(lo, hi, poly);
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// A closed ring traced in both spaces: `world` and `grid` (Y-down `(col, row)` index space)
@@ -862,6 +869,10 @@ pub(crate) fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
 /// then left out. Every ring is closed (`first == last`, at least 4 points). A hole without an
 /// enclosing exterior is an internal tracing bug and is reported, never silently dropped.
 pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> {
+    Ok(nested_polygons(rings)?.collect())
+}
+
+fn nested_polygons(rings: Vec<TracedRing>) -> Result<impl Iterator<Item = Polygon>, Error> {
     let mut exteriors: Vec<(Polygon, TracedRing, [f64; 4])> = Vec::new();
     let mut holes: Vec<TracedRing> = Vec::new();
 
@@ -922,8 +933,7 @@ pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> 
     // Hidden exteriors take their holes with them.
     Ok(exteriors
         .into_iter()
-        .filter_map(|(poly, ext, _)| ext.visible.then_some(poly))
-        .collect())
+        .filter_map(|(poly, ext, _)| ext.visible.then_some(poly)))
 }
 
 /// Static bounding-volume hierarchy over `[min_x, min_y, max_x, max_y]` boxes answering

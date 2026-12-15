@@ -18,6 +18,7 @@ mod polygonize;
 #[cfg(feature = "mvt")]
 mod varint;
 
+pub use contours::ContourScratch;
 pub use error::{Error, Resource};
 pub use geom::clip_ring;
 pub use grid::{Bbox, CellGrid, GridError, GridValues, NodeGrid, Scalar};

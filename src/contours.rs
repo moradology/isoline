@@ -208,6 +208,7 @@ enum ContourVertex {
     Edge(EdgeKey),
 }
 
+#[derive(Debug)]
 struct DirSeg {
     u: ContourVertex,
     v: ContourVertex,
@@ -226,7 +227,7 @@ struct DirSeg {
 /// `Vec` heap allocations.
 ///
 /// Uses `usize` indices so segment counts on 64-bit grids cannot collide with `EMPTY` or wrap.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct EdgeSlots([usize; 2]);
 
 impl EdgeSlots {
@@ -286,7 +287,15 @@ impl EdgeSlots {
     }
 }
 
-struct ContourScratch {
+/// Reusable contour workspace. Retains capacity for the chunk index, the largest
+/// level's segment graph and the longest chain, without borrowing the grid.
+#[derive(Debug, Default)]
+pub struct ContourScratch {
+    ranges: Vec<(f64, f64)>,
+    verts: Vec<ContourVertex>,
+    pts: Vec<[f64; 2]>,
+    g_pts: Vec<[f64; 2]>,
+    ring: Vec<[f64; 2]>,
     segs: Vec<DirSeg>,
     canceled: Vec<bool>,
     out_adj: HashMap<ContourVertex, EdgeSlots>,
@@ -297,16 +306,18 @@ struct ContourScratch {
 }
 
 impl ContourScratch {
-    fn new() -> Self {
-        Self {
-            segs: Vec::new(),
-            canceled: Vec::new(),
-            out_adj: HashMap::new(),
-            in_deg: HashMap::new(),
-            visited: Vec::new(),
-            open_starts: Vec::new(),
-            junctions: HashMap::new(),
-        }
+    /// Like [`NodeGrid::visit_contours_with_limits`](crate::NodeGrid::visit_contours_with_limits),
+    /// reusing this workspace across calls, including after errors.
+    pub fn visit<T: Scalar>(
+        &mut self,
+        grid: &crate::NodeGrid<'_, T>,
+        levels: &[f64],
+        limits: Limits,
+        mut emit: impl FnMut(f64, &[[f64; 2]]),
+    ) -> Result<(), Error> {
+        visit(&grid.raster, levels, limits, self, |i, line| {
+            emit(levels[i], line)
+        })
     }
 
     fn clear(&mut self) {
@@ -367,41 +378,79 @@ pub(crate) fn march<T: Scalar>(
     levels: &[f64],
     limits: Limits,
 ) -> Result<Vec<Contour>, Error> {
+    let mut out = Vec::new();
+    let mut last = None;
+    visit(
+        grid,
+        levels,
+        limits,
+        &mut ContourScratch::default(),
+        |i, line| {
+            // Equal levels at distinct input indices still produce distinct contours.
+            if last != Some(i) {
+                out.push(Contour {
+                    level: levels[i],
+                    lines: Vec::new(),
+                });
+                last = Some(i);
+            }
+            out.last_mut().unwrap().lines.push(line.to_vec());
+        },
+    )?;
+    Ok(out)
+}
+
+fn visit<T: Scalar>(
+    grid: &Raster<'_, T>,
+    levels: &[f64],
+    limits: Limits,
+    scratch: &mut ContourScratch,
+    mut emit: impl FnMut(usize, &[[f64; 2]]),
+) -> Result<(), Error> {
     check_finite(levels)?;
+    if levels.is_empty() {
+        return Ok(());
+    }
     let w = grid.width;
     let h = grid.height;
     let mut budget = Budget::new(limits);
-
-    let mut scratch = ContourScratch::new();
-    let mut out = Vec::new();
 
     // Finite (min, max) per (cell-row, CHUNK-column block) over the 2-row node window the
     // cells touch. A level `z` can only produce segments in a chunk if `min < z && z <= max`
     // (mask needs some corner `>= z` and some `< z`); non-finite nodes are ignored, which
     // only widens the range, and an all-non-finite chunk gets an empty range (never matches).
     const CHUNK: usize = 16;
-    let cell_cols = w.saturating_sub(1);
-    let chunks_per_row = cell_cols.div_ceil(CHUNK);
-    let mut chunk_range: Vec<(f64, f64)> = Vec::with_capacity(h.saturating_sub(1) * chunks_per_row);
-    for r in 0..h.saturating_sub(1) {
-        let row0 = &grid.values[r * w..(r + 1) * w];
-        let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
-        for k in 0..chunks_per_row {
-            let c0 = k * CHUNK;
-            let c1 = (c0 + CHUNK).min(cell_cols);
-            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for v in row0[c0..=c1].iter().chain(&row1[c0..=c1]) {
-                let v = v.to_f64();
-                if v.is_finite() {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
+    let chunks_per_row = (w - 1).div_ceil(CHUNK);
+    scratch.ranges.clear();
+    if levels.len() > 1 {
+        scratch.ranges.reserve((h - 1) * chunks_per_row);
+        // Each node row is shared by two cell rows. Finish the previous range
+        // and seed the next one from a single scan of this row.
+        for r in 0..h {
+            for c in (0..w - 1).step_by(CHUNK) {
+                let start = r * w + c;
+                let end = r * w + (c + CHUNK).min(w - 1);
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for i in start..=end {
+                    let v = grid.sample(i);
+                    if v.is_finite() {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+                if r > 0 {
+                    let prev = &mut scratch.ranges[(r - 1) * chunks_per_row + c / CHUNK];
+                    prev.0 = prev.0.min(lo);
+                    prev.1 = prev.1.max(hi);
+                }
+                if r < h - 1 {
+                    scratch.ranges.push((lo, hi));
                 }
             }
-            chunk_range.push((lo, hi));
         }
     }
 
-    for &z in levels {
+    for (index, &z) in levels.iter().enumerate() {
         scratch.clear();
 
         let edge_vertex = |axis_edge: CellEdge,
@@ -494,65 +543,50 @@ pub(crate) fn march<T: Scalar>(
         };
 
         for r in 0..h - 1 {
-            let row0 = &grid.values[r * w..(r + 1) * w];
-            let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
-            let mut skip_until = 0usize;
-            for c in 0..w - 1 {
-                if c % CHUNK == 0 {
-                    let (lo, hi) = chunk_range[r * chunks_per_row + c / CHUNK];
+            for start in (0..w - 1).step_by(CHUNK) {
+                if levels.len() > 1 {
+                    let (lo, hi) = scratch.ranges[r * chunks_per_row + start / CHUNK];
                     if !(lo < z && z <= hi) {
-                        // Skip the whole chunk: c advances via the inner skip below.
-                        skip_until = c + CHUNK;
+                        continue;
                     }
                 }
-                if c < skip_until {
-                    continue;
-                }
-                let tl = row0[c].to_f64();
-                let tr = row0[c + 1].to_f64();
-                let br = row1[c + 1].to_f64();
-                let bl = row1[c].to_f64();
-                // Skip quads touching nodata / non-finite cells so lines terminate cleanly at voids.
-                if !(tl.is_finite() && tr.is_finite() && br.is_finite() && bl.is_finite()) {
-                    continue;
-                }
-                let mask = ((tl >= z) as u8) << 3
-                    | ((tr >= z) as u8) << 2
-                    | ((br >= z) as u8) << 1
-                    | ((bl >= z) as u8);
-                if mask == 0 || mask == 15 {
-                    continue;
-                }
+                for c in start..(start + CHUNK).min(w - 1) {
+                    let [tl, tr, br, bl] = grid.corners(r * w + c);
+                    if !(tl.is_finite() && tr.is_finite() && br.is_finite() && bl.is_finite()) {
+                        continue;
+                    }
+                    let mask = ((tl >= z) as u8) << 3
+                        | ((tr >= z) as u8) << 2
+                        | ((br >= z) as u8) << 1
+                        | ((bl >= z) as u8);
+                    if mask == 0 || mask == 15 {
+                        continue;
+                    }
 
-                let before = scratch.segs.len();
-                level_segments(mask, [tl, tr, br, bl], z, |ea, eb| {
-                    let (u, pu, gu) = edge_vertex(ea, c, r, tl, tr, br, bl);
-                    let (v, pv, gv) = edge_vertex(eb, c, r, tl, tr, br, bl);
-                    scratch.push_seg(u, v, pu, pv, gu, gv);
-                });
-                budget.charge_edges(scratch.segs.len() - before)?;
+                    let before = scratch.segs.len();
+                    level_segments(mask, [tl, tr, br, bl], z, |ea, eb| {
+                        let (u, pu, gu) = edge_vertex(ea, c, r, tl, tr, br, bl);
+                        let (v, pv, gv) = edge_vertex(eb, c, r, tl, tr, br, bl);
+                        scratch.push_seg(u, v, pu, pv, gu, gv);
+                    });
+                    budget.charge_edges(scratch.segs.len() - before)?;
+                }
             }
         }
-
-        if scratch.segs.is_empty() {
-            continue;
-        }
-
-        let lines = chain_segments(&mut scratch, &mut budget)?;
-        if !lines.is_empty() {
-            out.push(Contour { level: z, lines });
+        if !scratch.segs.is_empty() {
+            chain_segments(scratch, &mut budget, &mut |line| emit(index, line))?;
         }
     }
-
-    Ok(out)
+    Ok(())
 }
 
 fn emit_closed(
     pts: &[[f64; 2]],
+    ring: &mut Vec<[f64; 2]>,
     budget: &mut Budget,
-    chains: &mut Vec<Vec<[f64; 2]>>,
+    emit: &mut impl FnMut(&[[f64; 2]]),
 ) -> Result<(), Error> {
-    let mut ring: Vec<[f64; 2]> = Vec::with_capacity(pts.len() + 1);
+    ring.clear();
     for &p in pts {
         if ring.last() != Some(&p) {
             ring.push(p);
@@ -566,7 +600,7 @@ fn emit_closed(
     }
     ring.push(ring[0]);
     budget.charge_vertices(ring.len())?;
-    chains.push(ring);
+    emit(ring);
     Ok(())
 }
 
@@ -579,7 +613,7 @@ fn walk_chain(
     scratch: &mut ContourScratch,
     start_idx: usize,
     budget: &mut Budget,
-    chains: &mut Vec<Vec<[f64; 2]>>,
+    emit: &mut impl FnMut(&[[f64; 2]]),
 ) -> Result<bool, Error> {
     let segs = &scratch.segs;
     let out_adj = &scratch.out_adj;
@@ -589,9 +623,15 @@ fn walk_chain(
     visited[start_idx] = true;
     let first = &segs[start_idx];
     let start_v = first.u;
-    let mut verts = vec![first.u, first.v];
-    let mut pts = vec![first.pu, first.pv];
-    let mut g_pts = vec![first.gu, first.gv];
+    let verts = &mut scratch.verts;
+    verts.clear();
+    verts.extend([first.u, first.v]);
+    let pts = &mut scratch.pts;
+    pts.clear();
+    pts.extend([first.pu, first.pv]);
+    let g_pts = &mut scratch.g_pts;
+    g_pts.clear();
+    g_pts.extend([first.gu, first.gv]);
     let mut cur_v = first.v;
     let mut prev_g = first.gu;
     let mut cur_g = first.gv;
@@ -606,7 +646,7 @@ fn walk_chain(
         if cands.len() > 1 {
             let pos = verts.len() - 1;
             if let Some(&first_pos) = junctions.get(&cur_v) {
-                emit_closed(&pts[first_pos..pos], budget, chains)?;
+                emit_closed(&pts[first_pos..pos], &mut scratch.ring, budget, emit)?;
                 for v in &verts[first_pos + 1..pos] {
                     junctions.remove(v);
                 }
@@ -635,13 +675,13 @@ fn walk_chain(
     }
 
     if cur_v == start_v {
-        emit_closed(&pts, budget, chains)?;
+        emit_closed(pts, &mut scratch.ring, budget, emit)?;
         Ok(false)
     } else {
         pts.dedup();
         if pts.len() >= 2 {
             budget.charge_vertices(pts.len())?;
-            chains.push(pts);
+            emit(pts);
         }
         Ok(true)
     }
@@ -650,10 +690,10 @@ fn walk_chain(
 fn chain_segments(
     scratch: &mut ContourScratch,
     budget: &mut Budget,
-) -> Result<Vec<Vec<[f64; 2]>>, Error> {
+    emit: &mut impl FnMut(&[[f64; 2]]),
+) -> Result<(), Error> {
     scratch.visited.clear();
     scratch.visited.extend_from_slice(&scratch.canceled);
-    let mut chains = Vec::new();
 
     // Pass 1: open polylines anchored at vertices with excess outgoing half-edges
     // (`out_deg > in_deg`), sorted deterministically by topological vertex.
@@ -680,7 +720,7 @@ fn chain_segments(
             if remaining_open == 0 {
                 break;
             }
-            if !scratch.visited[seg_i] && walk_chain(scratch, seg_i, budget, &mut chains)? {
+            if !scratch.visited[seg_i] && walk_chain(scratch, seg_i, budget, emit)? {
                 remaining_open -= 1;
             }
         }
@@ -689,11 +729,11 @@ fn chain_segments(
     // Pass 2: remaining interior closed rings.
     for seg_i in 0..scratch.segs.len() {
         if !scratch.visited[seg_i] {
-            walk_chain(scratch, seg_i, budget, &mut chains)?;
+            walk_chain(scratch, seg_i, budget, emit)?;
         }
     }
 
-    Ok(chains)
+    Ok(())
 }
 
 #[cfg(test)]
