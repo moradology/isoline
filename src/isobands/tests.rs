@@ -708,3 +708,105 @@ fn spike_dedup_filters_world_ring_only_keeping_hole_nesting() {
     let polys: usize = bands.iter().map(|b| b.polygons.len()).sum();
     assert_eq!(polys, 1);
 }
+
+#[test]
+fn grid_rounding_preserves_world_triangle_73() {
+    let values = [-1.0, -1.0, 0.0, 1e-17];
+    let grid = NodeGrid::vertices([0.0, 0.0, 1.0, 1e17], 2, 2, &values[..]).unwrap();
+    let bands = grid.isobands(&[0.0, 1.0]).unwrap();
+    assert_eq!(bands.len(), 1);
+    assert_eq!(bands[0].polygons.len(), 1);
+    let poly = &bands[0].polygons[0];
+    assert!(poly.holes.is_empty());
+    assert_eq!(poly.exterior.len(), 4);
+    assert_eq!(poly.exterior.first(), poly.exterior.last());
+    assert_eq!(shoelace_2x_f64(&poly.exterior), 1.0);
+
+    // Translating the same triangle makes its unit height vanish in world space too.
+    let shifted = NodeGrid::vertices([0.0, 1e17, 1.0, 2e17], 2, 2, &values[..]).unwrap();
+    assert!(shifted.isobands(&[0.0, 1.0]).unwrap().is_empty());
+}
+
+#[test]
+fn grid_rounding_preserves_complementary_island_and_hole_73() {
+    // All four crossings round to (1, 1) in the grid but form a diamond around
+    // the world origin. Its two windings must cancel across neighboring bands.
+    let mut values = [1.0; 9];
+    values[4] = -1e-17;
+    let grid = NodeGrid::vertices([-1e17, -1e17, 1e17, 1e17], 3, 3, &values[..]).unwrap();
+    let bands = grid.isobands(&[-1.0, 0.0, 2.0]).unwrap();
+    assert_eq!(bands.len(), 2);
+    assert_eq!(bands[0].polygons.len(), 1);
+    assert_eq!(bands[1].polygons.len(), 1);
+    let island = &bands[0].polygons[0];
+    let shell = &bands[1].polygons[0];
+    assert_eq!(shell.holes.len(), 1);
+    assert_eq!(shoelace_2x_f64(&island.exterior), 4.0);
+    assert_eq!(shoelace_2x_f64(&shell.holes[0]), -4.0);
+}
+
+#[test]
+fn grid_rounding_preserves_collapsed_annulus_73() {
+    for n in [3, 5] {
+        let mut values = vec![1.0; n * n];
+        values[n * n / 2] = -3e-17;
+        let grid = NodeGrid::vertices([-1e17, -1e17, 1e17, 1e17], n, n, values).unwrap();
+        let bands = grid.isobands(&[-2e-17, -1e-17]).unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].polygons.len(), 1);
+        let annulus = &bands[0].polygons[0];
+        assert_eq!(annulus.holes.len(), 1);
+
+        // The inner and outer diamonds have radii 1 and 2 on the 3x3 grid,
+        // halved on the 5x5 grid. Twice a diamond's area is 4r².
+        let inner = if n == 3 { 4.0 } else { 1.0 };
+        assert!((shoelace_2x_f64(&annulus.exterior) - 4.0 * inner).abs() < 1e-13);
+        assert!((shoelace_2x_f64(&annulus.holes[0]) + inner).abs() < 1e-13);
+        for &p in &annulus.holes[0] {
+            assert!(point_in_ring_2d(p, &annulus.exterior));
+        }
+
+        let full = grid.isobands(&[-4e-17, -2e-17, -1e-17, 2.0]).unwrap();
+        assert_eq!(full.len(), 3);
+        assert_eq!(full[1], bands[0]);
+        assert_eq!(full[0].polygons.len(), 1);
+        assert_eq!(full[2].polygons.len(), 1);
+        assert!(full[0].polygons[0].holes.is_empty());
+        assert_eq!(full[2].polygons[0].holes.len(), 1);
+        assert!((shoelace_2x_f64(&full[0].polygons[0].exterior) - inner).abs() < 1e-13);
+        assert!((shoelace_2x_f64(&full[2].polygons[0].holes[0]) + 4.0 * inner).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn collapsed_holes_choose_the_smallest_enclosing_world_ring() {
+    // Two concentric annuli project to the same grid node. The outer hole's
+    // interior point also lies in the smaller island, which cannot own it.
+    fn diamond(r: f64, hole: bool) -> TracedRing {
+        let mut world = vec![[r, 0.0], [0.0, -r], [-r, 0.0], [0.0, r], [r, 0.0]];
+        if hole {
+            world.reverse();
+        }
+        TracedRing {
+            world,
+            grid: vec![[1.0, 1.0]; 5],
+            area2: if hole { -0.0 } else { 0.0 },
+            noise: 0.0,
+            visible: true,
+        }
+    }
+
+    let polygons = nest_rings(vec![
+        diamond(4.0, false),
+        diamond(3.0, true),
+        diamond(2.0, false),
+        diamond(1.0, true),
+    ])
+    .unwrap();
+    assert_eq!(polygons.len(), 2);
+    for poly in polygons {
+        assert_eq!(poly.holes.len(), 1);
+        let outer = poly.exterior[0][0];
+        assert_eq!(poly.holes[0][0][0], outer - 1.0);
+    }
+}

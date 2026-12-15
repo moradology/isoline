@@ -61,7 +61,7 @@ fn axis_pow2_scale(max_delta: f64) -> (bool, f64) {
 /// (e.g. `1e-200`), huge (e.g. `1e200`, `[-1e308, 1e308]`), and extreme-aspect rings neither
 /// underflow to zero nor overflow to infinity. Returns `(0.0, 0.0)` for rings with fewer than 3
 /// vertices, zero span along either axis, or non-finite coordinates.
-pub(crate) fn shoelace_2x_scaled_f64(ring: &[[f64; 2]]) -> (f64, f64) {
+fn shoelace_2x_scaled_f64(ring: &[[f64; 2]]) -> (f64, f64) {
     if ring.len() < 3 {
         return (0.0, 0.0);
     }
@@ -122,14 +122,188 @@ pub(crate) fn shoelace_2x_scaled_f64(ring: &[[f64; 2]]) -> (f64, f64) {
 /// Normalizes each axis by an exact power of two before multiplying so tiny (e.g. `1e-200`) and
 /// huge (e.g. `1e200`, `[-1e308, 1e308]`) rings neither underflow to zero nor overflow to infinity.
 pub(crate) fn shoelace_sign_f64(ring: &[[f64; 2]]) -> i8 {
-    let (sum, _) = shoelace_2x_scaled_f64(ring);
-    if sum > 0.0 {
-        1
-    } else if sum < 0.0 {
-        -1
+    // Resolve cancellation near the error bound with expansion arithmetic.
+    let (sum, noise) = shoelace_2x_scaled_f64(ring);
+    if sum.is_finite() && sum.abs() > noise {
+        if sum > 0.0 { 1 } else { -1 }
     } else {
-        0
+        shoelace_2x_exact_f64(ring).1
     }
+}
+
+/// Error-free difference `a - b = s + e` (Knuth's TwoDiff).
+#[inline]
+fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b;
+    let bv = a - s;
+    let e = (a - (s + bv)) + (bv - b);
+    (s, e)
+}
+
+/// Add scalar `q` into a non-overlapping Shewchuk floating-point expansion `exp`
+/// (increasing magnitude, zero-eliminated).
+fn grow_expansion(exp: &mut Vec<f64>, mut q: f64) {
+    if q == 0.0 {
+        return;
+    }
+    let mut write = 0;
+    for read in 0..exp.len() {
+        let (new_q, h) = two_sum(q, exp[read]);
+        q = new_q;
+        if h != 0.0 {
+            exp[write] = h;
+            write += 1;
+        }
+    }
+    exp.truncate(write);
+    if q != 0.0 {
+        exp.push(q);
+    }
+}
+
+#[inline]
+fn pow2_f64(exp: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+#[inline]
+fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
+    while exp > 1023 {
+        val *= pow2_f64(1023);
+        exp -= 1023;
+    }
+    while exp < -1022 {
+        val *= pow2_f64(-1022);
+        exp += 1022;
+    }
+    val * pow2_f64(exp)
+}
+
+/// Exact power-of-two normalization for origin-shifted differences along one axis.
+#[derive(Clone, Copy)]
+struct AxisExactScale {
+    halve: bool,
+    subnormal_lift: bool,
+    scale: f64,
+    total_shift: i32,
+}
+
+impl AxisExactScale {
+    fn from_max_delta(max_delta: f64) -> Self {
+        if !max_delta.is_finite() {
+            Self {
+                halve: true,
+                subnormal_lift: false,
+                scale: pow2_f64(-1022),
+                total_shift: -1023,
+            }
+        } else if max_delta < f64::MIN_POSITIVE {
+            let lifted = max_delta * pow2_f64(512);
+            let exp = ((lifted.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            let shift = (-exp).clamp(-1022, 1022);
+            Self {
+                halve: false,
+                subnormal_lift: true,
+                scale: pow2_f64(shift),
+                total_shift: 512 + shift,
+            }
+        } else {
+            let exp = ((max_delta.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            let shift = (-exp).clamp(-1022, 1022);
+            Self {
+                halve: false,
+                subnormal_lift: false,
+                scale: pow2_f64(shift),
+                total_shift: shift,
+            }
+        }
+    }
+
+    #[inline]
+    fn diff(self, a: f64, a0: f64) -> (f64, f64) {
+        let (hi, lo) = if self.halve {
+            two_diff(0.5 * a, 0.5 * a0)
+        } else {
+            two_diff(a, a0)
+        };
+        if self.subnormal_lift {
+            let lift = pow2_f64(512);
+            (hi * lift * self.scale, lo * lift * self.scale)
+        } else {
+            (hi * self.scale, lo * self.scale)
+        }
+    }
+}
+
+/// Exact signed `2 * area` and exact winding sign (`-1`, `0`, `+1`) via origin-shifted,
+/// power-of-two normalized Shewchuk expansion arithmetic.
+///
+/// Zero-width out-and-back rings cancel identically to `(0.0, 0)`, while arbitrarily long,
+/// thin, or diagonal non-degenerate rings preserve their exact area and sign without
+/// `O(n * L^2)` cancellation noise.
+pub(crate) fn shoelace_2x_exact_f64(ring: &[[f64; 2]]) -> (f64, i8) {
+    if ring.len() < 3 {
+        return (0.0, 0);
+    }
+    let [x0, y0] = ring[0];
+    if !(x0.is_finite() && y0.is_finite()) {
+        return (0.0, 0);
+    }
+    let mut max_dx = 0.0_f64;
+    let mut max_dy = 0.0_f64;
+    for &[x, y] in &ring[1..] {
+        if !(x.is_finite() && y.is_finite()) {
+            return (0.0, 0);
+        }
+        max_dx = max_dx.max((x - x0).abs());
+        max_dy = max_dy.max((y - y0).abs());
+    }
+    if max_dx == 0.0 || max_dy == 0.0 {
+        return (0.0, 0);
+    }
+
+    let sx = AxisExactScale::from_max_delta(max_dx);
+    let sy = AxisExactScale::from_max_delta(max_dy);
+
+    let mut exp: Vec<f64> = Vec::with_capacity(8);
+    let (mut ax_hi, mut ax_lo) = sx.diff(ring[1][0], x0);
+    let (mut ay_hi, mut ay_lo) = sy.diff(ring[1][1], y0);
+    for &[bx, by] in &ring[2..] {
+        let (bx_hi, bx_lo) = sx.diff(bx, x0);
+        let (by_hi, by_lo) = sy.diff(by, y0);
+        for (u, v) in [
+            (ax_hi, by_hi),
+            (ax_hi, by_lo),
+            (ax_lo, by_hi),
+            (ax_lo, by_lo),
+            (-bx_hi, ay_hi),
+            (-bx_hi, ay_lo),
+            (-bx_lo, ay_hi),
+            (-bx_lo, ay_lo),
+        ] {
+            if u != 0.0 && v != 0.0 {
+                let (p, e) = two_prod(u, v);
+                grow_expansion(&mut exp, p);
+                grow_expansion(&mut exp, e);
+            }
+        }
+        ax_hi = bx_hi;
+        ax_lo = bx_lo;
+        ay_hi = by_hi;
+        ay_lo = by_lo;
+    }
+
+    let Some(&top) = exp.last() else {
+        return (0.0, 0);
+    };
+    let sign = if top > 0.0 { 1 } else { -1 };
+    let scaled_sum: f64 = exp.iter().copied().sum();
+    let mut unscaled = scale_by_pow2(scaled_sum, -(sx.total_shift + sy.total_shift));
+    if unscaled == 0.0 {
+        unscaled = f64::from(sign) * f64::from_bits(1);
+    }
+    (unscaled, sign)
 }
 
 /// One half-plane of an axis-aligned clip rectangle.
@@ -311,7 +485,8 @@ pub(crate) fn load_open_finite_ring(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>) 
 /// Accepts open or closed rings; non-finite (`NaN` / `±inf`) vertices are skipped. Boundary
 /// crossings are computed with exact-scaling arithmetic, so long-span and extreme-magnitude
 /// segments do not overflow or cancel. Returns an open ring (no repeated closing vertex), or an
-/// empty `Vec` if the ring is degenerate or lies entirely outside `rect`.
+/// empty `Vec` if the ring is degenerate or lies entirely outside `rect`. A clipped result
+/// with zero signed area, including contact at only a point or along an edge, is empty.
 ///
 /// ```
 /// let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]];
@@ -327,6 +502,14 @@ pub fn clip_ring(ring: &[[f64; 2]], rect: [f64; 4]) -> Vec<[f64; 2]> {
     }
     let mut output = Vec::with_capacity(input.capacity());
     sutherland_hodgman_edges(rect, &mut input, &mut output);
+    // A crossing at an existing vertex can emit it twice, including across the seam.
+    input.dedup();
+    if input.len() > 1 && input.first() == input.last() {
+        input.pop();
+    }
+    if input.len() < 3 || shoelace_sign_f64(&input) == 0 {
+        input.clear();
+    }
     input
 }
 
@@ -398,6 +581,29 @@ mod tests {
             shoelace_sign_f64(&[[0.0, 0.0], [0.0, f64::NAN], [1.0, 0.0]]),
             0
         );
+    }
+
+    #[test]
+    fn clip_ring_discards_boundary_contacts_and_collinear_rings_73() {
+        let triangle = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        assert!(clip_ring(&triangle, [1.0, 0.0, 2.0, 1.0]).is_empty());
+        assert!(clip_ring(&triangle, [0.0, -1.0, 1.0, 0.0]).is_empty());
+        let line = [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]];
+        assert!(clip_ring(&line, [0.0, 0.0, 2.0, 2.0]).is_empty());
+    }
+
+    #[test]
+    fn clip_ring_discards_closed_collinear_ring() {
+        let ring = [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [0.0, 0.0]];
+        assert!(clip_ring(&ring, [0.0, 0.0, 2.0, 2.0]).is_empty());
+    }
+
+    #[test]
+    fn clip_ring_keeps_open_triangle_at_boundary_73() {
+        let ring = [[0.0, 0.0], [1.0, 1.0], [-1.0, 1.0]];
+        let clipped = clip_ring(&ring, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(clipped.len(), 3);
+        assert_eq!(shoelace_2x_f64(&clipped), 1.0);
     }
 
     #[test]

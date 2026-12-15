@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use crate::contours::{CellEdge, EdgeAxis, EdgeKey, interp_edge, level_segments};
 use crate::error::check_finite;
+use crate::geom::{intersect_axis, shoelace_2x_exact_f64, shoelace_sign_f64};
 use crate::grid::{Raster, Scalar};
 use crate::limits::Budget;
 use crate::{Error, Isoband, Limits, Polygon};
@@ -418,7 +419,7 @@ pub(crate) fn visit<T: Scalar>(
 }
 
 /// A closed ring traced in both spaces: `world` and `grid` (Y-down `(col, row)` index space)
-/// coordinates, with `area2 = 2 * grid area` (`> 0` exterior, `< 0` hole).
+/// coordinates, with `area2 = 2 * grid area` (positive exterior, negative hole, including signed zero).
 pub(crate) struct TracedRing {
     pub(crate) world: Vec<[f64; 2]>,
     pub(crate) grid: Vec<[f64; 2]>,
@@ -444,10 +445,9 @@ fn trace_closed_rings(scratch: &mut BandScratch) -> Vec<TracedRing> {
     let mut junctions: HashMap<TopoVertex, usize> = HashMap::new();
 
     fn emit_ring(world_slice: &[[f64; 2]], grid_slice: &[[f64; 2]], rings: &mut Vec<TracedRing>) {
-        // Drop consecutive equal world points and collapse A-B-A out-and-back spikes (which
+        // Drop consecutive equal world points and collapse A-B-A out-and-back spikes.
         // Only the emitted world ring is filtered; the grid ring stays unfiltered so area
         // sign and hole nesting are computed on the true topology.
-        // unfiltered so area sign and hole nesting are computed on the true topology.
         let mut keep: Vec<usize> = Vec::with_capacity(world_slice.len());
         for i in 0..world_slice.len() {
             let p = world_slice[i];
@@ -490,27 +490,22 @@ fn trace_closed_rings(scratch: &mut BandScratch) -> Vec<TracedRing> {
             world_vec = keep.iter().map(|&i| world_slice[i]).collect();
             &world_vec[..]
         };
+        let w_sign = shoelace_sign_f64(world_slice);
         let (mut g_area2, mut g_noise) = shoelace_2x_with_bound(grid_slice);
         if !(g_area2.is_finite() && g_noise.is_finite() && g_area2.abs() > g_noise) {
-            let (exact_area2, exact_sign) = shoelace_2x_exact_f64(grid_slice);
-            if exact_sign == 0 {
-                return;
+            g_area2 = shoelace_2x_exact_f64(grid_slice).0;
+            if g_area2 == 0.0 {
+                if w_sign == 0 {
+                    return;
+                }
+                // Interpolation can round onto a grid node while remaining distinct in
+                // world space. North-up reflects Y, so recover the grid winding from
+                // the opposite world sign without inventing area for nesting.
+                g_area2 = 0.0_f64.copysign(-f64::from(w_sign));
             }
-            g_area2 = exact_area2;
             g_noise = 4.0 * f64::EPSILON * g_area2.abs();
         }
-        // North-up affine (`step_x > 0`, `step_y < 0`) flips orientation.
-        // Use power-of-two axis-normalized shoelace so extreme-scale bboxes (<= 1e-160 or
-        // >= 1e160) neither underflow to 0 nor overflow to +-inf; fall back to exact
-        // expansion shoelace when the fast bound is uncertain (e.g. diagonal long thin bands).
-        let (w_area2, w_noise) = crate::geom::shoelace_2x_scaled_f64(world_slice);
-        let w_sign = if w_area2.is_finite() && w_noise.is_finite() && w_area2.abs() > w_noise {
-            if w_area2 > 0.0 { 1 } else { -1 }
-        } else {
-            shoelace_2x_exact_f64(world_slice).1
-        };
-        let g_sign = if g_area2 > 0.0 { 1 } else { -1 };
-        let visible = w_sign != 0 && w_sign == -g_sign;
+        let visible = w_sign != 0 && (w_sign < 0) == g_area2.is_sign_positive();
         let mut world = Vec::with_capacity(world_slice.len() + 1);
         world.extend_from_slice(world_slice);
         world.push(world_slice[0]);
@@ -610,198 +605,6 @@ fn shoelace_2x_with_bound(ring: &[[f64; 2]]) -> (f64, f64) {
     (sum, err)
 }
 
-/// Error-free sum `a + b = s + e` (Knuth's TwoSum).
-#[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let bv = s - a;
-    let e = (a - (s - bv)) + (b - bv);
-    (s, e)
-}
-
-/// Error-free difference `a - b = s + e` (Knuth's TwoDiff).
-#[inline]
-fn two_diff(a: f64, b: f64) -> (f64, f64) {
-    let s = a - b;
-    let bv = a - s;
-    let e = (a - (s + bv)) + (bv - b);
-    (s, e)
-}
-
-/// Error-free product `a * b = p + e` using IEEE 754 FMA.
-#[inline]
-fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let p = a * b;
-    let e = a.mul_add(b, -p);
-    (p, e)
-}
-
-/// Add scalar `q` into a non-overlapping Shewchuk floating-point expansion `exp`
-/// (increasing magnitude, zero-eliminated).
-fn grow_expansion(exp: &mut Vec<f64>, mut q: f64) {
-    if q == 0.0 {
-        return;
-    }
-    let mut write = 0;
-    for read in 0..exp.len() {
-        let (new_q, h) = two_sum(q, exp[read]);
-        q = new_q;
-        if h != 0.0 {
-            exp[write] = h;
-            write += 1;
-        }
-    }
-    exp.truncate(write);
-    if q != 0.0 {
-        exp.push(q);
-    }
-}
-
-#[inline]
-fn pow2_f64(exp: i32) -> f64 {
-    debug_assert!((-1022..=1023).contains(&exp));
-    f64::from_bits(((exp + 1023) as u64) << 52)
-}
-
-#[inline]
-fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
-    while exp > 1023 {
-        val *= pow2_f64(1023);
-        exp -= 1023;
-    }
-    while exp < -1022 {
-        val *= pow2_f64(-1022);
-        exp += 1022;
-    }
-    val * pow2_f64(exp)
-}
-
-/// Exact power-of-two normalization for origin-shifted differences along one axis.
-#[derive(Clone, Copy)]
-struct AxisExactScale {
-    halve: bool,
-    subnormal_lift: bool,
-    scale: f64,
-    total_shift: i32,
-}
-
-impl AxisExactScale {
-    fn from_max_delta(max_delta: f64) -> Self {
-        if !max_delta.is_finite() {
-            Self {
-                halve: true,
-                subnormal_lift: false,
-                scale: pow2_f64(-1022),
-                total_shift: -1023,
-            }
-        } else if max_delta < f64::MIN_POSITIVE {
-            let lifted = max_delta * pow2_f64(512);
-            let exp = ((lifted.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-            let shift = (-exp).clamp(-1022, 1022);
-            Self {
-                halve: false,
-                subnormal_lift: true,
-                scale: pow2_f64(shift),
-                total_shift: 512 + shift,
-            }
-        } else {
-            let exp = ((max_delta.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-            let shift = (-exp).clamp(-1022, 1022);
-            Self {
-                halve: false,
-                subnormal_lift: false,
-                scale: pow2_f64(shift),
-                total_shift: shift,
-            }
-        }
-    }
-
-    #[inline]
-    fn diff(self, a: f64, a0: f64) -> (f64, f64) {
-        let (hi, lo) = if self.halve {
-            two_diff(0.5 * a, 0.5 * a0)
-        } else {
-            two_diff(a, a0)
-        };
-        if self.subnormal_lift {
-            let lift = pow2_f64(512);
-            (hi * lift * self.scale, lo * lift * self.scale)
-        } else {
-            (hi * self.scale, lo * self.scale)
-        }
-    }
-}
-
-/// Exact signed `2 * area` and exact winding sign (`-1`, `0`, `+1`) via origin-shifted,
-/// power-of-two normalized Shewchuk expansion arithmetic.
-///
-/// Zero-width out-and-back rings cancel identically to `(0.0, 0)`, while arbitrarily long,
-/// thin, or diagonal non-degenerate rings preserve their exact area and sign without
-/// `O(n * L^2)` cancellation noise.
-fn shoelace_2x_exact_f64(ring: &[[f64; 2]]) -> (f64, i8) {
-    if ring.len() < 3 {
-        return (0.0, 0);
-    }
-    let [x0, y0] = ring[0];
-    if !(x0.is_finite() && y0.is_finite()) {
-        return (0.0, 0);
-    }
-    let mut max_dx = 0.0_f64;
-    let mut max_dy = 0.0_f64;
-    for &[x, y] in &ring[1..] {
-        if !(x.is_finite() && y.is_finite()) {
-            return (0.0, 0);
-        }
-        max_dx = max_dx.max((x - x0).abs());
-        max_dy = max_dy.max((y - y0).abs());
-    }
-    if max_dx == 0.0 || max_dy == 0.0 {
-        return (0.0, 0);
-    }
-
-    let sx = AxisExactScale::from_max_delta(max_dx);
-    let sy = AxisExactScale::from_max_delta(max_dy);
-
-    let mut exp: Vec<f64> = Vec::with_capacity(8);
-    let (mut ax_hi, mut ax_lo) = sx.diff(ring[1][0], x0);
-    let (mut ay_hi, mut ay_lo) = sy.diff(ring[1][1], y0);
-    for &[bx, by] in &ring[2..] {
-        let (bx_hi, bx_lo) = sx.diff(bx, x0);
-        let (by_hi, by_lo) = sy.diff(by, y0);
-        for (u, v) in [
-            (ax_hi, by_hi),
-            (ax_hi, by_lo),
-            (ax_lo, by_hi),
-            (ax_lo, by_lo),
-            (-bx_hi, ay_hi),
-            (-bx_hi, ay_lo),
-            (-bx_lo, ay_hi),
-            (-bx_lo, ay_lo),
-        ] {
-            if u != 0.0 && v != 0.0 {
-                let (p, e) = two_prod(u, v);
-                grow_expansion(&mut exp, p);
-                grow_expansion(&mut exp, e);
-            }
-        }
-        ax_hi = bx_hi;
-        ax_lo = bx_lo;
-        ay_hi = by_hi;
-        ay_lo = by_lo;
-    }
-
-    let Some(&top) = exp.last() else {
-        return (0.0, 0);
-    };
-    let sign = if top > 0.0 { 1 } else { -1 };
-    let scaled_sum: f64 = exp.iter().copied().sum();
-    let mut unscaled = scale_by_pow2(scaled_sum, -(sx.total_shift + sy.total_shift));
-    if unscaled == 0.0 {
-        unscaled = f64::from(sign) * f64::from_bits(1);
-    }
-    (unscaled, sign)
-}
-
 /// A point strictly inside closed `ring`, as far from its boundary as a single scanline
 /// allows: the midpoint of the widest inside interval on the horizontal line halfway across
 /// the largest gap between vertex `y` values.
@@ -815,13 +618,13 @@ fn interior_point(ring: &[[f64; 2]]) -> [f64; 2] {
     let y = ys
         .windows(2)
         .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-        .map_or(ys[0], |w| 0.5 * (w[0] + w[1]));
+        .map_or(ys[0], |w| w[0].midpoint(w[1]));
     let mut xs: Vec<f64> = ring
         .windows(2)
         .filter(|e| (e[0][1] > y) != (e[1][1] > y))
         .map(|e| {
             let ([xi, yi], [xj, yj]) = (e[0], e[1]);
-            xi + (y - yi) * (xj - xi) / (yj - yi)
+            intersect_axis(yi, xi, yj, xj, y)
         })
         .collect();
     xs.sort_by(f64::total_cmp);
@@ -831,7 +634,7 @@ fn interior_point(ring: &[[f64; 2]]) -> [f64; 2] {
         .0
         .iter()
         .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-        .map_or(ring[0][0], |w| 0.5 * (w[0] + w[1]));
+        .map_or(ring[0][0], |w| w[0].midpoint(w[1]));
     [x, y]
 }
 
@@ -852,7 +655,7 @@ pub(crate) fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
     for i in 0..n {
         let [xi, yi] = ring[i];
         let [xj, yj] = ring[j];
-        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+        if ((yi > py) != (yj > py)) && px < intersect_axis(yi, xi, yj, xj, py) {
             inside = !inside;
         }
         j = i;
@@ -862,10 +665,11 @@ pub(crate) fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
 
 /// Group traced rings into polygons, assigning each hole to its smallest enclosing exterior.
 ///
-/// Containment is decided in grid index space, so nesting does not depend on the world
-/// affine: a hole belongs to the smallest exterior that contains a point strictly inside the
-/// hole and is at least as large as the hole (up to rounding), which rules out islands lying
-/// inside the hole itself. Hidden rings (see [`TracedRing::visible`]) nest normally and are
+/// Normally containment is decided in grid index space. If either ring has rounded to
+/// zero grid area, use world space for that pair. In either space, a hole belongs to
+/// the smallest exterior containing an interior point of the hole and at least as large
+/// as the hole (up to rounding). This rules out islands inside the hole itself.
+/// Hidden rings (see [`TracedRing::visible`]) nest normally and are
 /// then left out. Every ring is closed (`first == last`, at least 4 points). A hole without an
 /// enclosing exterior is an internal tracing bug and is reported, never silently dropped.
 pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> {
@@ -879,7 +683,7 @@ fn nested_polygons(rings: Vec<TracedRing>) -> Result<impl Iterator<Item = Polygo
     for mut ring in rings {
         debug_assert!(ring.world.len() >= 4 && ring.world.first() == ring.world.last());
         debug_assert!(ring.grid.len() >= 4 && ring.grid.first() == ring.grid.last());
-        if ring.area2 > 0.0 {
+        if ring.area2.is_sign_positive() {
             let bbox = ring.grid.iter().fold(
                 [
                     f64::INFINITY,
@@ -906,18 +710,38 @@ fn nested_polygons(rings: Vec<TracedRing>) -> Result<impl Iterator<Item = Polygo
     // Sort exteriors ascending by area so each hole matches the tightest enclosing island first.
     exteriors.sort_by(|a, b| a.1.area2.total_cmp(&b.1.area2));
 
+    // Signed zero preserves winding but cannot distinguish concentric rings.
+    // Unsigned world areas have the same ordering as their IEEE 754 bit patterns.
+    let collapsed = exteriors.partition_point(|e| e.1.area2 == 0.0);
+    exteriors[..collapsed]
+        .sort_by_cached_key(|e| shoelace_2x_exact_f64(&e.0.exterior).0.abs().to_bits());
+
     let index = BboxIndex::new(exteriors.iter().map(|e| e.2).collect());
     let mut candidates: Vec<usize> = Vec::new();
     for mut hole in holes {
-        let [x, y] = interior_point(&hole.grid);
-        let min_area2 = -hole.area2 - hole.noise;
-        // Candidates are exactly the exteriors whose bbox contains the point; scanning them in
-        // ascending sorted index reproduces the smallest-area-first linear scan.
-        index.query([x, y], &mut candidates);
+        // The grid bbox test is inclusive, even for a ring rounded to one node.
+        // In that case a vertex is a valid lookup key, but not a containment probe.
+        let probe = if hole.area2 == 0.0 {
+            hole.grid[0]
+        } else {
+            interior_point(&hole.grid)
+        };
+        index.query(probe, &mut candidates);
         candidates.sort_unstable();
+        let mut world_hole = None;
         let owner = candidates.iter().copied().find(|&i| {
-            let ext = &exteriors[i].1;
-            ext.area2 + ext.noise >= min_area2 && point_in_ring_2d([x, y], &ext.grid)
+            let (poly, ext, _) = &exteriors[i];
+            if hole.area2 == 0.0 || ext.area2 == 0.0 {
+                let (point, area) = *world_hole.get_or_insert_with(|| {
+                    (
+                        interior_point(&hole.world),
+                        shoelace_2x_exact_f64(&hole.world).0.abs(),
+                    )
+                });
+                return shoelace_2x_exact_f64(&poly.exterior).0.abs() >= area
+                    && point_in_ring_2d(point, &poly.exterior);
+            }
+            ext.area2 + ext.noise >= -hole.area2 - hole.noise && point_in_ring_2d(probe, &ext.grid)
         });
         let Some(owner) = owner else {
             return Err(Error::Topology("hole has no enclosing exterior ring"));

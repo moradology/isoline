@@ -19,6 +19,8 @@
 use arbitrary::Arbitrary;
 use isoline::{CellGrid, ClassPolygons, Contour, Error, Isoband, Limits, NodeGrid, Polygon};
 use libfuzzer_sys::fuzz_target;
+use num_rational::BigRational;
+use std::cmp::Ordering;
 
 const MAX_SIDE: usize = 24;
 
@@ -122,6 +124,29 @@ fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
             (a - x0) * (d - y0) - (c - x0) * (b - y0)
         })
         .sum()
+}
+
+/// Winding of a closed world ring. Even the origin-shifted products can underflow
+/// (e.g. a checkerboard corner cut at f64::from_bits(65311)).
+fn winding(ring: &[[f64; 2]], area2: f64) -> Ordering {
+    // Unit grid deltas are bounded by MAX_SIDE. Allow for O(n) rounded operations
+    // on a sum of O(n) products. This bound only selects the exact fallback.
+    let scale = ring.len() as f64 * MAX_SIDE as f64;
+    if area2.abs() > 8.0 * f64::EPSILON * scale * scale {
+        return area2.total_cmp(&0.0);
+    }
+
+    // Check the original coordinates independently of the library's winding predicate.
+    let exact = |v| BigRational::from_float(v).expect("finite ring coordinate");
+    let sum: BigRational = ring
+        .windows(2)
+        .map(|edge| {
+            let [x, y] = edge[0];
+            let [u, v] = edge[1];
+            exact(x) * exact(v) - exact(y) * exact(u)
+        })
+        .sum();
+    sum.cmp(&BigRational::ZERO)
 }
 
 /// Map north-up world coordinates (`y = top - row`) back to Y-down grid coordinates, so
@@ -422,13 +447,22 @@ fn check_isobands(input: &Input, w: usize, h: usize, vals: &[f64], breaks: &[f64
                 check_ring_closed(ring);
                 out_vertices += ring.len();
                 out_edges += ring.len() - 1;
-                let a = 0.5 * shoelace_2x_f64(&ring[..ring.len() - 1]);
+                let area2 = shoelace_2x_f64(&ring[..ring.len() - 1]);
+                let sign = winding(ring, area2);
                 if ri == 0 {
-                    assert!(a > 0.0, "isoband exterior must be CCW in Y-up world space");
+                    assert_eq!(
+                        sign,
+                        Ordering::Greater,
+                        "isoband exterior must be CCW in Y-up world space"
+                    );
                 } else {
-                    assert!(a < 0.0, "isoband hole must be CW in Y-up world space");
+                    assert_eq!(
+                        sign,
+                        Ordering::Less,
+                        "isoband hole must be CW in Y-up world space"
+                    );
                 }
-                area += a;
+                area += 0.5 * area2;
             }
             let rings = flip_polygon(poly, top);
             let (ext, holes) = rings.split_first().expect("polygon without exterior");
