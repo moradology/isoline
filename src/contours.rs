@@ -419,7 +419,7 @@ fn visit<T: Scalar>(
     // cells touch. A level `z` can only produce segments in a chunk if `min < z && z <= max`
     // (mask needs some corner `>= z` and some `< z`); non-finite nodes are ignored, which
     // only widens the range, and an all-non-finite chunk gets an empty range (never matches).
-    const CHUNK: usize = 16;
+
     let chunks_per_row = (w - 1).div_ceil(CHUNK);
     scratch.ranges.clear();
     if levels.len() > 1 {
@@ -453,128 +453,143 @@ fn visit<T: Scalar>(
     for (index, &z) in levels.iter().enumerate() {
         scratch.clear();
 
-        let edge_vertex = |axis_edge: CellEdge,
-                           c: usize,
-                           r: usize,
-                           tl: f64,
-                           tr: f64,
-                           br: f64,
-                           bl: f64|
-         -> (ContourVertex, [f64; 2], [f64; 2]) {
-            let (ek, p0, p1, g0, g1, v0, v1) = match axis_edge {
-                CellEdge::Top => (
-                    EdgeKey {
-                        axis: EdgeAxis::H,
-                        row: r as u32,
-                        col: c as u32,
-                    },
-                    grid.node_xy(c, r),
-                    grid.node_xy(c + 1, r),
-                    [c as f64, r as f64],
-                    [(c + 1) as f64, r as f64],
-                    tl,
-                    tr,
-                ),
-                CellEdge::Right => (
-                    EdgeKey {
-                        axis: EdgeAxis::V,
-                        row: r as u32,
-                        col: (c + 1) as u32,
-                    },
-                    grid.node_xy(c + 1, r),
-                    grid.node_xy(c + 1, r + 1),
-                    [(c + 1) as f64, r as f64],
-                    [(c + 1) as f64, (r + 1) as f64],
-                    tr,
-                    br,
-                ),
-                CellEdge::Bottom => (
-                    EdgeKey {
-                        axis: EdgeAxis::H,
-                        row: (r + 1) as u32,
-                        col: c as u32,
-                    },
-                    grid.node_xy(c, r + 1),
-                    grid.node_xy(c + 1, r + 1),
-                    [c as f64, (r + 1) as f64],
-                    [(c + 1) as f64, (r + 1) as f64],
-                    bl,
-                    br,
-                ),
-                CellEdge::Left => (
-                    EdgeKey {
-                        axis: EdgeAxis::V,
-                        row: r as u32,
-                        col: c as u32,
-                    },
-                    grid.node_xy(c, r),
-                    grid.node_xy(c, r + 1),
-                    [c as f64, r as f64],
-                    [c as f64, (r + 1) as f64],
-                    tl,
-                    bl,
-                ),
-            };
-            if v0 == z {
-                return (
-                    ContourVertex::Corner {
-                        row: g0[1] as u32,
-                        col: g0[0] as u32,
-                    },
-                    p0,
-                    g0,
-                );
-            }
-            if v1 == z {
-                return (
-                    ContourVertex::Corner {
-                        row: g1[1] as u32,
-                        col: g1[0] as u32,
-                    },
-                    p1,
-                    g1,
-                );
-            }
-            (
-                ContourVertex::Edge(ek),
-                interp_edge(p0, v0, p1, v1, z),
-                interp_edge(g0, v0, g1, v1, z),
-            )
-        };
-
-        for r in 0..h - 1 {
-            for start in (0..w - 1).step_by(CHUNK) {
-                if levels.len() > 1 {
-                    let (lo, hi) = scratch.ranges[r * chunks_per_row + start / CHUNK];
-                    if !(lo < z && z <= hi) {
-                        continue;
-                    }
-                }
-                for c in start..(start + CHUNK).min(w - 1) {
-                    let [tl, tr, br, bl] = grid.corners(r * w + c);
-                    if !(tl.is_finite() && tr.is_finite() && br.is_finite() && bl.is_finite()) {
-                        continue;
-                    }
-                    let mask = ((tl >= z) as u8) << 3
-                        | ((tr >= z) as u8) << 2
-                        | ((br >= z) as u8) << 1
-                        | ((bl >= z) as u8);
-                    if mask == 0 || mask == 15 {
-                        continue;
-                    }
-
-                    let before = scratch.segs.len();
-                    level_segments(mask, [tl, tr, br, bl], z, |ea, eb| {
-                        let (u, pu, gu) = edge_vertex(ea, c, r, tl, tr, br, bl);
-                        let (v, pv, gv) = edge_vertex(eb, c, r, tl, tr, br, bl);
-                        scratch.push_seg(u, v, pu, pv, gu, gv);
-                    });
-                    budget.charge_edges(scratch.segs.len() - before)?;
-                }
-            }
-        }
+        collect(grid, 0..h - 1, 0, z, scratch, &mut budget)?;
         if !scratch.segs.is_empty() {
             chain_segments(scratch, &mut budget, &mut |line| emit(index, line))?;
+        }
+    }
+    Ok(())
+}
+
+const CHUNK: usize = 16;
+pub(crate) fn collect<T: Scalar>(
+    grid: &Raster<'_, T>,
+    rows: std::ops::Range<usize>,
+    offset: usize,
+    z: f64,
+    scratch: &mut ContourScratch,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    let w = grid.width;
+    let chunks_per_row = (w - 1).div_ceil(CHUNK);
+    let edge_vertex = |axis_edge: CellEdge,
+                       c: usize,
+                       r: usize,
+                       tl: f64,
+                       tr: f64,
+                       br: f64,
+                       bl: f64|
+     -> (ContourVertex, [f64; 2], [f64; 2]) {
+        let (ek, p0, p1, g0, g1, v0, v1) = match axis_edge {
+            CellEdge::Top => (
+                EdgeKey {
+                    axis: EdgeAxis::H,
+                    row: r as u32,
+                    col: c as u32,
+                },
+                grid.node_xy(c, r),
+                grid.node_xy(c + 1, r),
+                [c as f64, r as f64],
+                [(c + 1) as f64, r as f64],
+                tl,
+                tr,
+            ),
+            CellEdge::Right => (
+                EdgeKey {
+                    axis: EdgeAxis::V,
+                    row: r as u32,
+                    col: (c + 1) as u32,
+                },
+                grid.node_xy(c + 1, r),
+                grid.node_xy(c + 1, r + 1),
+                [(c + 1) as f64, r as f64],
+                [(c + 1) as f64, (r + 1) as f64],
+                tr,
+                br,
+            ),
+            CellEdge::Bottom => (
+                EdgeKey {
+                    axis: EdgeAxis::H,
+                    row: (r + 1) as u32,
+                    col: c as u32,
+                },
+                grid.node_xy(c, r + 1),
+                grid.node_xy(c + 1, r + 1),
+                [c as f64, (r + 1) as f64],
+                [(c + 1) as f64, (r + 1) as f64],
+                bl,
+                br,
+            ),
+            CellEdge::Left => (
+                EdgeKey {
+                    axis: EdgeAxis::V,
+                    row: r as u32,
+                    col: c as u32,
+                },
+                grid.node_xy(c, r),
+                grid.node_xy(c, r + 1),
+                [c as f64, r as f64],
+                [c as f64, (r + 1) as f64],
+                tl,
+                bl,
+            ),
+        };
+        if v0 == z {
+            return (
+                ContourVertex::Corner {
+                    row: g0[1] as u32,
+                    col: g0[0] as u32,
+                },
+                p0,
+                g0,
+            );
+        }
+        if v1 == z {
+            return (
+                ContourVertex::Corner {
+                    row: g1[1] as u32,
+                    col: g1[0] as u32,
+                },
+                p1,
+                g1,
+            );
+        }
+        (
+            ContourVertex::Edge(ek),
+            interp_edge(p0, v0, p1, v1, z),
+            interp_edge(g0, v0, g1, v1, z),
+        )
+    };
+
+    for r in rows {
+        for start in (0..w - 1).step_by(CHUNK) {
+            if !scratch.ranges.is_empty() {
+                let (lo, hi) = scratch.ranges[r * chunks_per_row + start / CHUNK];
+                if !(lo < z && z <= hi) {
+                    continue;
+                }
+            }
+            for c in start..(start + CHUNK).min(w - 1) {
+                let [tl, tr, br, bl] = grid.corners((r - offset) * w + c);
+                if !(tl.is_finite() && tr.is_finite() && br.is_finite() && bl.is_finite()) {
+                    continue;
+                }
+                let mask = ((tl >= z) as u8) << 3
+                    | ((tr >= z) as u8) << 2
+                    | ((br >= z) as u8) << 1
+                    | ((bl >= z) as u8);
+                if mask == 0 || mask == 15 {
+                    continue;
+                }
+
+                let before = scratch.segs.len();
+                level_segments(mask, [tl, tr, br, bl], z, |ea, eb| {
+                    let (u, pu, gu) = edge_vertex(ea, c, r, tl, tr, br, bl);
+                    let (v, pv, gv) = edge_vertex(eb, c, r, tl, tr, br, bl);
+                    scratch.push_seg(u, v, pu, pv, gu, gv);
+                });
+                budget.charge_edges(scratch.segs.len() - before)?;
+            }
         }
     }
     Ok(())
@@ -687,7 +702,7 @@ fn walk_chain(
     }
 }
 
-fn chain_segments(
+pub(crate) fn chain_segments(
     scratch: &mut ContourScratch,
     budget: &mut Budget,
     emit: &mut impl FnMut(&[[f64; 2]]),

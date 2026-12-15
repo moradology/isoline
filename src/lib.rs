@@ -15,6 +15,7 @@ mod limits;
 #[cfg_attr(docsrs, doc(cfg(feature = "mvt")))]
 pub mod mvt;
 mod polygonize;
+pub mod rows;
 #[cfg(feature = "mvt")]
 mod varint;
 

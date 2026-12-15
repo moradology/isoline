@@ -339,7 +339,7 @@ pub(crate) struct Raster<'a, T: Scalar = f64> {
 
 /// How grid points relate to the bbox; each registration has its own construction rule.
 #[derive(Clone, Copy)]
-enum Layout {
+pub(crate) enum Layout {
     /// Nodes at pixel centres: `n` steps span the bbox, inset by half a step.
     PixelCenters,
     /// Nodes on the bbox edges: `n - 1` steps span the bbox.
@@ -441,6 +441,17 @@ impl<'a, T: Scalar> Raster<'a, T> {
         height: usize,
         values: Cow<'a, [T]>,
     ) -> Result<Self, GridError> {
+        Self::registered(layout, bbox, width, height, Some(values))
+    }
+
+    // Row input uses the same affine and index checks but stores a sliding window.
+    pub(crate) fn registered(
+        layout: Layout,
+        bbox: Bbox,
+        width: usize,
+        height: usize,
+        values: Option<Cow<'a, [T]>>,
+    ) -> Result<Self, GridError> {
         let min_side = layout.min_side();
         if width < min_side || height < min_side {
             return Err(GridError::TooSmall {
@@ -452,10 +463,13 @@ impl<'a, T: Scalar> Raster<'a, T> {
         if width > layout.max_side() || height > layout.max_side() {
             return Err(GridError::TooLarge { width, height });
         }
-        let len = values.len();
-        if width.checked_mul(height) != Some(len) {
-            return Err(GridError::LengthMismatch { len, width, height });
+        if let Some(ref values) = values {
+            let len = values.len();
+            if width.checked_mul(height) != Some(len) {
+                return Err(GridError::LengthMismatch { len, width, height });
+            }
         }
+        let values = values.unwrap_or_default();
         let arr = bbox.to_array();
         if !arr.iter().all(|v| v.is_finite()) {
             return Err(GridError::NonFiniteBbox { bbox: arr });
