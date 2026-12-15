@@ -761,17 +761,27 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
         let Some((min, max)) = self.finite_min_max() else {
             return Ok(Vec::new());
         };
-        let lo = (min / interval).ceil();
-        let hi = (max / interval).floor();
-        if hi < lo {
-            return Ok(Vec::new());
-        }
+        let mut lo = (min / interval).ceil();
+        let mut hi = (max / interval).floor();
         // `!(x <= cap)` also rejects NaN/inf from overflowing quotients.
         let exceeded = Error::LimitExceeded {
             resource: crate::Resource::Levels,
             limit: MAX_LEVELS as usize,
         };
-        if !(lo.abs() <= MAX_EXACT_K && hi.abs() <= MAX_EXACT_K && hi - lo < MAX_LEVELS) {
+        if !(lo.abs() <= MAX_EXACT_K && hi.abs() <= MAX_EXACT_K) {
+            return Err(exceeded);
+        }
+        // Division can round past an integer whose product lands on the endpoint.
+        if lo > -MAX_EXACT_K && (lo - 1.0) * interval >= min {
+            lo -= 1.0;
+        }
+        if hi < MAX_EXACT_K && (hi + 1.0) * interval <= max {
+            hi += 1.0;
+        }
+        if hi < lo {
+            return Ok(Vec::new());
+        }
+        if hi - lo >= MAX_LEVELS {
             return Err(exceeded);
         }
         let count = (hi - lo) as usize + 1;
