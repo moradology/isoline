@@ -86,14 +86,14 @@ theorem horizontal_degree (a b l r c d s t : Bool) :
   unfold sharedDegree
   rw [(edge_counts _ _ bottom).1, (edge_counts _ _ top).1]
   simp only [side]
-  cases l <;> cases r <;> decide
+  cases l <;> cases r <;> simp
 
 theorem vertical_degree (a u v b c d s t : Bool) :
     sharedDegree (incidence ⟨a,u,v,b⟩ s right) (incidence ⟨u,c,d,v⟩ t left) u v := by
   unfold sharedDegree
   rw [(edge_counts _ _ right).1, (edge_counts _ _ left).1]
   simp only [side]
-  cases u <;> cases v <;> decide
+  cases u <;> cases v <;> simp
 
 inductive BandClass where
   | below | inside | above
