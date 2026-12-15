@@ -139,7 +139,7 @@ impl<'a, T: Scalar, const N: usize> GridValues<'a, T> for &'a [T; N] {
 /// assert_eq!(a, [-10.0, 20.0, 30.0, 50.0]);
 /// assert_eq!((a.width(), a.height()), (40.0, 30.0));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Bbox {
     /// Western / minimum X coordinate.
     pub min_x: f64,
@@ -153,6 +153,7 @@ pub struct Bbox {
 
 impl Bbox {
     /// Construct a bounding box from `[min_x, min_y, max_x, max_y]`.
+    #[must_use]
     #[inline]
     pub const fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
         Self {
@@ -164,18 +165,21 @@ impl Bbox {
     }
 
     /// Horizontal span `max_x - min_x`.
+    #[must_use]
     #[inline]
     pub const fn width(&self) -> f64 {
         self.max_x - self.min_x
     }
 
     /// Vertical span `max_y - min_y`.
+    #[must_use]
     #[inline]
     pub const fn height(&self) -> f64 {
         self.max_y - self.min_y
     }
 
     /// Convert to `[min_x, min_y, max_x, max_y]`.
+    #[must_use]
     #[inline]
     pub const fn to_array(self) -> [f64; 4] {
         [self.min_x, self.min_y, self.max_x, self.max_y]
@@ -226,7 +230,10 @@ impl std::fmt::Display for Bbox {
 }
 
 /// Validation error returned by the [`NodeGrid`] and [`CellGrid`] constructors.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Floating-point fields use numeric equality, so signed zeros compare equal.
+/// All NaNs compare equal regardless of sign or payload.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum GridError {
     /// Grid dimensions are below the minimum this constructor accepts.
@@ -280,6 +287,65 @@ pub enum GridError {
         step_y: f64,
     },
 }
+
+fn float_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+impl PartialEq for GridError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::TooSmall {
+                    width,
+                    height,
+                    min_side,
+                },
+                Self::TooSmall {
+                    width: other_width,
+                    height: other_height,
+                    min_side: other_min_side,
+                },
+            ) => width == other_width && height == other_height && min_side == other_min_side,
+            (
+                Self::TooLarge { width, height },
+                Self::TooLarge {
+                    width: other_width,
+                    height: other_height,
+                },
+            ) => width == other_width && height == other_height,
+            (
+                Self::LengthMismatch { len, width, height },
+                Self::LengthMismatch {
+                    len: other_len,
+                    width: other_width,
+                    height: other_height,
+                },
+            ) => len == other_len && width == other_width && height == other_height,
+            (
+                Self::MaskLengthMismatch { len, expected },
+                Self::MaskLengthMismatch {
+                    len: other_len,
+                    expected: other_expected,
+                },
+            ) => len == other_len && expected == other_expected,
+            (
+                Self::InvalidCellSize { step_x, step_y },
+                Self::InvalidCellSize {
+                    step_x: other_step_x,
+                    step_y: other_step_y,
+                },
+            ) => float_eq(*step_x, *other_step_x) && float_eq(*step_y, *other_step_y),
+            (Self::NonFiniteBbox { bbox: a }, Self::NonFiniteBbox { bbox: b })
+            | (Self::EmptyExtent { bbox: a }, Self::EmptyExtent { bbox: b }) => {
+                a.iter().zip(b).all(|(&x, &y)| float_eq(x, y))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for GridError {}
 
 impl std::fmt::Display for GridError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

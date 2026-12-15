@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn grid_error_equality_ignores_zero_sign_and_nan_sign_and_payload() {
+    for (a, b) in [
+        (-0.0, 0.0),
+        (f64::NAN, -f64::NAN),
+        (f64::NAN, f64::from_bits(f64::NAN.to_bits() ^ 1)),
+    ] {
+        let bbox = |x| GridError::NonFiniteBbox {
+            bbox: [f64::INFINITY, x, 1.0, 1.0],
+        };
+        let steps = |x| GridError::InvalidCellSize {
+            step_x: x,
+            step_y: x,
+        };
+        assert_eq!(bbox(a), bbox(b));
+        assert_eq!(steps(a), steps(b));
+    }
+}
+
 type Ctor = fn([f64; 4], usize, usize, Vec<f64>) -> Result<Raster<'static>, GridError>;
 
 const CTORS: [Ctor; 3] = [
@@ -468,4 +487,9 @@ fn masks_must_cover_exactly_one_byte_per_sample() {
             err
         );
     }
+}
+
+#[test]
+fn default_bbox_is_zero() {
+    assert_eq!(Bbox::default(), [0.0; 4]);
 }
