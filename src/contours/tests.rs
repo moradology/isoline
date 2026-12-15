@@ -542,3 +542,102 @@ fn contour_budget_matches_surviving_vertices() {
         check(6, &values, &[1., 2., 3.]);
     }
 }
+
+#[test]
+fn exhaustive_level_segments_topology() {
+    use super::{CellEdge, level_segments};
+
+    let corners_for = |mask: u8, high: f64| -> [f64; 4] {
+        let bit = |shift: u8| if (mask >> shift) & 1 != 0 { high } else { 0.0 };
+        [bit(3), bit(2), bit(1), bit(0)]
+    };
+    let z = 1.0;
+
+    // All 16 masks x both saddle center polarities (high=1.5 => avg < 1.0; high=2.5 => avg > 1.0).
+    for mask in 0u8..16 {
+        for high in [1.5, 2.5] {
+            let c = corners_for(mask, high);
+            let mut segs = Vec::new();
+            level_segments(mask, c, z, |u, v| segs.push((u, v)));
+
+            let mut counts = [0usize; 4];
+            for &(u, v) in &segs {
+                assert_ne!(
+                    u as usize, v as usize,
+                    "degenerate segment for mask={mask} high={high}"
+                );
+                counts[u as usize] += 1;
+                counts[v as usize] += 1;
+            }
+            let crosses = [
+                (c[0] >= z) != (c[1] >= z), // Top
+                (c[1] >= z) != (c[2] >= z), // Right
+                (c[2] >= z) != (c[3] >= z), // Bottom
+                (c[3] >= z) != (c[0] >= z), // Left
+            ];
+            for edge in 0..4 {
+                assert_eq!(
+                    counts[edge],
+                    usize::from(crosses[edge]),
+                    "edge count mismatch mask={mask} high={high} edge={edge}"
+                );
+            }
+        }
+    }
+
+    // All 256 horizontal and 256 vertical adjacent-cell corner assignments x saddle polarities:
+    // the shared interior edge must have matching opposite-direction crossings.
+    for bits in 0u8..=255 {
+        let b = |i: u8| ((bits >> i) & 1) != 0;
+        let to_mask = |tl: bool, tr: bool, br: bool, bl: bool| -> u8 {
+            ((tl as u8) << 3) | ((tr as u8) << 2) | ((br as u8) << 1) | (bl as u8)
+        };
+        for high in [1.5, 2.5] {
+            // Horizontal pair: left cell (0,1,4,3), right cell (1,2,5,4); shared edge Right/Left.
+            let ml = to_mask(b(0), b(1), b(4), b(3));
+            let mr = to_mask(b(1), b(2), b(5), b(4));
+            let (mut l_out, mut l_in, mut r_out, mut r_in) = (0, 0, 0, 0);
+            level_segments(ml, corners_for(ml, high), z, |u, v| {
+                if matches!(u, CellEdge::Right) {
+                    l_in += 1;
+                }
+                if matches!(v, CellEdge::Right) {
+                    l_out += 1;
+                }
+            });
+            level_segments(mr, corners_for(mr, high), z, |u, v| {
+                if matches!(u, CellEdge::Left) {
+                    r_in += 1;
+                }
+                if matches!(v, CellEdge::Left) {
+                    r_out += 1;
+                }
+            });
+            assert_eq!(l_out, r_in, "horiz out/in mismatch bits={bits} high={high}");
+            assert_eq!(r_out, l_in, "horiz in/out mismatch bits={bits} high={high}");
+
+            // Vertical pair: top cell (0,1,3,2), bottom cell (2,3,5,4); shared edge Bottom/Top.
+            let mt = to_mask(b(0), b(1), b(3), b(2));
+            let mb = to_mask(b(2), b(3), b(5), b(4));
+            let (mut t_out, mut t_in, mut b_out, mut b_in) = (0, 0, 0, 0);
+            level_segments(mt, corners_for(mt, high), z, |u, v| {
+                if matches!(u, CellEdge::Bottom) {
+                    t_in += 1;
+                }
+                if matches!(v, CellEdge::Bottom) {
+                    t_out += 1;
+                }
+            });
+            level_segments(mb, corners_for(mb, high), z, |u, v| {
+                if matches!(u, CellEdge::Top) {
+                    b_in += 1;
+                }
+                if matches!(v, CellEdge::Top) {
+                    b_out += 1;
+                }
+            });
+            assert_eq!(t_out, b_in, "vert out/in mismatch bits={bits} high={high}");
+            assert_eq!(b_out, t_in, "vert in/out mismatch bits={bits} high={high}");
+        }
+    }
+}

@@ -150,17 +150,10 @@ No GeoTIFF I/O, no CRS reprojection, and no MVT decoder. If you only need standa
 
 ## Verification
 
-The [Lean 4 proofs](https://github.com/moradology/isoline/tree/main/proofs/lean)
-verify local invariants of handwritten cell tables **before interpolation,
-snapping threshold hits to corners, or cancelling segments**. They do not prove
-equivalence to Rust, saddle selection, global topology, or numerical accuracy.
+Unit tests exhaustively check the Rust marching-squares and isoband topology directly:
 
-Each contour segment joins distinct edges. A cell uses an edge exactly once
-when its corners lie on opposite sides of the threshold (equality counts as
-above). For either saddle choice, two valid neighboring cells contribute one
-segment each at a shared crossing. For all 81 isoband corner patterns, the
-threshold crossings match in opposite directions across shared edges, and
-border spans agree with an independent clipping specification.
+- **Contour cell & pair topology** (`contours::tests::exhaustive_level_segments_topology`): across all 16 corner masks and both saddle polarities, every emitted segment joins distinct edges, each edge is used once iff its corners straddle the threshold, and across all 256 horizontal and 256 vertical adjacent-cell pairs shared interior crossings match in opposite directions.
+- **Isoband cell & pair topology** (`isobands::tests::exhaustive_isoband_cell_and_pair_topology`): across all 81 single-cell band patterns and all 729 horizontal + 729 vertical adjacent-cell pairs through `NodeGrid::isobands`, every emitted polygon closes cleanly with CCW exteriors and CW holes.
 
 ## Testing
 

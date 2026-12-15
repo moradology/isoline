@@ -1,5 +1,0 @@
-name = "isoline-proofs"
-defaultTargets = ["IsolineProofs"]
-
-[[lean_lib]]
-name = "IsolineProofs"
