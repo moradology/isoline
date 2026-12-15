@@ -48,6 +48,18 @@ def segments (c : Cell Bool) (s : Bool) := level_segments c.tl c.tr c.br c.bl s
 
 def endpoints (ss : List (Edge × Edge)) := ss.flatMap fun p => [p.1, p.2]
 
+/-- Pin each branch as well as distinguishing the two choices for each mask. -/
+theorem saddle_pairings :
+    let m5 := level_segments false true false true
+    let m10 := level_segments true false true false
+    m5 true = [(right, top), (left, bottom)] ∧
+    m5 false = [(left, top), (right, bottom)] ∧
+    m5 true ≠ m5 false ∧
+    m10 true = [(top, right), (bottom, left)] ∧
+    m10 false = [(top, left), (bottom, right)] ∧
+    m10 true ≠ m10 false := by
+  decide
+
 theorem distinct_endpoints (a b c d s : Bool) :
     (∀ p ∈ level_segments a b c d s, p.1 ≠ p.2) ∧
     (endpoints (level_segments a b c d s)).Nodup := by
@@ -147,15 +159,36 @@ def signature (c : Cell BandClass) (e : Edge) (sl sh border : Bool) : Signature 
   ⟨flow (mask c geLo) sl e, -(flow (mask c geHi) sh e),
    if border then perimeter p.1 p.2 else none⟩
 
+/-- Clip the start and end independently to the band. An edge crossing both
+    thresholds has a span between them but touches neither grid corner. -/
+def expectedSpan (a b : BandClass) : Span :=
+  if a = b ∧ a ≠ inside then none
+  else
+    let entryPoint := match a with
+      | below => lo
+      | inside => startCorner
+      | above => hi
+    let exitPoint := match b with
+      | below => lo
+      | inside => endCorner
+      | above => hi
+    some (entryPoint, exitPoint)
+
 /-- Independent side specification. The high contour runs backwards. -/
 def expected (a b : BandClass) (border : Bool) : Signature :=
   ⟨direction (geLo a) (geLo b), direction (geHi b) (geHi a),
-   if border then perimeter a b else none⟩
+   if border then expectedSpan a b else none⟩
 
 def spanFlow (span : Span) (p : Point) : Int :=
   match span with
   | none => 0
   | some (a, b) => (if a = p then 1 else 0) - (if b = p then 1 else 0)
+
+/-- Only inside corners contribute grid endpoints, with clockwise orientation. -/
+theorem perimeter_corners (a b : BandClass) :
+    spanFlow (perimeter a b) startCorner = (if a = inside then 1 else 0) ∧
+    spanFlow (perimeter a b) endCorner = (if b = inside then -1 else 0) := by
+  cases a <;> cases b <;> decide
 
 /-- A clipped perimeter segment continues each contour that meets the border. -/
 theorem border_balance (a b : BandClass) :
@@ -170,6 +203,15 @@ theorem band_cases (c : Cell BandClass) (e : Edge) (sl sh border : Bool) :
   rw [(edge_counts (mask c geLo) sl e).2, (edge_counts (mask c geHi) sh e).2]
   obtain ⟨a, b, f, d⟩ := c
   cases a <;> cases b <;> cases f <;> cases d <;> cases e <;> cases border <;> decide
+
+/-- State the four clockwise border spans directly in terms of the corners. -/
+theorem perimeter_cases (c : Cell BandClass) (sl sh : Bool) :
+    (signature c top sl sh true).grid = expectedSpan c.tl c.tr ∧
+    (signature c right sl sh true).grid = expectedSpan c.tr c.br ∧
+    (signature c bottom sl sh true).grid = expectedSpan c.br c.bl ∧
+    (signature c left sl sh true).grid = expectedSpan c.bl c.tl := by
+  rw [band_cases, band_cases, band_cases, band_cases]
+  exact ⟨rfl, rfl, rfl, rfl⟩
 
 def opposite (x : Signature) : Signature := ⟨-x.low, -x.high, reverseSpan x.grid⟩
 

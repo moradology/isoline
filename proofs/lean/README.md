@@ -8,16 +8,24 @@ lake env lean check_axioms.lean
 ```
 
 The toolchain file pins Lean 4.36.0. There are no external packages. The audit
-checks every declaration in the topology module and permits only `propext`,
-`Classical.choice` and `Quot.sound` as dependencies.
+requires exactly 13 named theorems and rejects custom axioms. It checks the
+axiom dependencies of every theorem, definition and opaque declaration in the
+topology module, including generated auxiliaries. Only `propext`,
+`Classical.choice` and `Quot.sound` are allowed.
 
-[Topology.lean](IsolineProofs/Topology.lean) models the Rust tables by hand.
-The 16 contour masks are checked with both saddle decisions. A crossing on a
-shared edge of two valid cells has degree two. For the 81 classifications of
-four corners relative to `[lo, hi)`, each threshold has one start for every
-end across that edge. The two candidate perimeter spans reverse exactly.
-Rust emits those spans only at domain or nodata boundaries.
+[Topology.lean](IsolineProofs/Topology.lean) verifies local invariants of
+handwritten cell tables **before interpolation, snapping threshold hits to
+corners, or cancelling segments**. It does not prove equivalence to Rust,
+saddle selection, global topology, or numerical accuracy.
 
-These are statements about edge crossings before interpolation, merging exact
-threshold hits at corners, or removing degenerate segments. They do not verify
-the saddle calculation, line or ring tracing, or the Rust implementation itself.
+The proofs cover all 16 contour masks with both saddle choices. For masks 5
+and 10 they pin the exact directed segment pairs for each choice. A crossing
+on a shared edge of two valid cells has degree two.
+
+For all 81 classifications of four corners relative to `[lo, hi)`, each
+threshold has one start for every end across a shared edge. On a border,
+the proofs compare the perimeter table with an independent specification
+that clips each endpoint to the band. An inside-to-inside edge keeps both
+corners. A below-to-above edge keeps only the span from `lo` to `hi`, so
+neither grid corner contributes flow. Reversing a side reverses its span.
+Interior edges contribute no perimeter span.
