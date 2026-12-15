@@ -284,7 +284,7 @@ mod tests {
         let mut stream =
             Rows::new(bbox, 2, 5, Operation::Isobands(vec![1.0, 2.0]), limits).unwrap();
         let mut streamed: Result<Vec<Isoband>, Error> = Ok(Vec::new());
-        for row in values.chunks_exact(2) {
+        for row in values.as_chunks::<2>().0 {
             if let Err(e) = stream.push(row) {
                 streamed = Err(e);
                 break;
