@@ -1250,3 +1250,30 @@ fn mvt_isobands_multi_grid_sweep_emits_only_valid_features_70() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn mvt_isobands_gap_rounds_to_shared_edge_73() {
+    let values = [1.0, -0.0001, 1.0, 1.0, -0.0001, 1.0];
+    let bbox = [0.0, 0.0, 2.0, 1.0];
+    let grid = NodeGrid::vertices(bbox, 3, 2, &values[..]).unwrap();
+    let bands = grid.isobands(&[0.0, 2.0]).unwrap();
+    let polys = &bands[0].polygons;
+    assert_eq!(polys.len(), 2);
+    assert!(polys.iter().all(|p| p.holes.is_empty()));
+    let mut layer = Layer::with_extent("b", 4096, 0).unwrap();
+    assert!(layer.push_polygons_in_bbox(None, polys, bbox, []));
+    let rings = decode_mvt_polygon_rings(&single_feature_geometry(layer));
+    assert_valid_mvt_feature(&rings, "gap rounded to x = 2048");
+    assert_eq!(count_exteriors_holes(&rings), (1, 0));
+    assert_eq!(net_area_2x(&rings), 2 * 4096 * 4096);
+}
+
+#[test]
+fn mvt_shared_edge_union_keeps_both_holes_73() {
+    let left = vec![rect(0.0, 0.0, 4.9, 6.0), rect(1.0, 1.0, 3.0, 3.0)];
+    let right = vec![rect(5.1, 0.0, 10.0, 6.0), rect(6.0, 2.0, 9.0, 5.0)];
+    let rings = decode_mvt_polygon_rings(&encode_polys(&[left, right], 16, 0));
+    assert_valid_mvt_feature(&rings, "shared edge with holes on both sides");
+    assert_eq!(count_exteriors_holes(&rings), (1, 2));
+    assert_eq!(net_area_2x(&rings), 2 * (60 - 4 - 9));
+}
