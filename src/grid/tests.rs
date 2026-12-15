@@ -312,6 +312,18 @@ fn levels_every_spans_range_with_absolute_multiples() {
 }
 
 #[test]
+fn levels_every_keeps_decimal_upper_endpoint() {
+    let g = NodeGrid::vertices([0., 0., 1., 1.], 2, 2, vec![4.2, 4.3, 4.2, 4.3]).unwrap();
+    assert_eq!(g.levels_every(0.1).unwrap(), [4.2, 4.3]);
+}
+
+#[test]
+fn levels_every_keeps_decimal_lower_endpoint() {
+    let g = NodeGrid::vertices([0., 0., 1., 1.], 2, 2, vec![-4.3, -4.2, -4.3, -4.2]).unwrap();
+    assert_eq!(g.levels_every(0.1).unwrap(), [-4.3, -4.2]);
+}
+
+#[test]
 fn levels_every_deduplicates_rounded_multiples() {
     // Above 2^53 the spacing is 2, so some multiples of 1.5 round alike.
     let base = 2.0_f64.powi(53);
