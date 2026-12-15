@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::contours::{CellEdge, EdgeAxis, EdgeKey, interp_edge, level_segments};
 use crate::error::check_finite;
-use crate::geom::{shoelace_2x_exact_f64, shoelace_sign_f64};
+use crate::geom::{intersect_axis, shoelace_2x_exact_f64, shoelace_sign_f64};
 use crate::grid::{Raster, Scalar};
 use crate::limits::Budget;
 use crate::{Error, Isoband, Limits, Polygon};
@@ -618,13 +618,13 @@ fn interior_point(ring: &[[f64; 2]]) -> [f64; 2] {
     let y = ys
         .windows(2)
         .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-        .map_or(ys[0], |w| 0.5 * (w[0] + w[1]));
+        .map_or(ys[0], |w| w[0].midpoint(w[1]));
     let mut xs: Vec<f64> = ring
         .windows(2)
         .filter(|e| (e[0][1] > y) != (e[1][1] > y))
         .map(|e| {
             let ([xi, yi], [xj, yj]) = (e[0], e[1]);
-            xi + (y - yi) * (xj - xi) / (yj - yi)
+            intersect_axis(yi, xi, yj, xj, y)
         })
         .collect();
     xs.sort_by(f64::total_cmp);
@@ -634,7 +634,7 @@ fn interior_point(ring: &[[f64; 2]]) -> [f64; 2] {
         .0
         .iter()
         .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
-        .map_or(ring[0][0], |w| 0.5 * (w[0] + w[1]));
+        .map_or(ring[0][0], |w| w[0].midpoint(w[1]));
     [x, y]
 }
 
@@ -655,7 +655,7 @@ pub(crate) fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
     for i in 0..n {
         let [xi, yi] = ring[i];
         let [xj, yj] = ring[j];
-        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+        if ((yi > py) != (yj > py)) && px < intersect_axis(yi, xi, yj, xj, py) {
             inside = !inside;
         }
         j = i;
@@ -665,10 +665,11 @@ pub(crate) fn point_in_ring_2d(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
 
 /// Group traced rings into polygons, assigning each hole to its smallest enclosing exterior.
 ///
-/// Containment is decided in grid index space, so nesting does not depend on the world
-/// affine: a hole belongs to the smallest exterior that contains a point strictly inside the
-/// hole and is at least as large as the hole (up to rounding), which rules out islands lying
-/// inside the hole itself. Hidden rings (see [`TracedRing::visible`]) nest normally and are
+/// Normally containment is decided in grid index space. If either ring has rounded to
+/// zero grid area, use world space for that pair. In either space, a hole belongs to
+/// the smallest exterior containing an interior point of the hole and at least as large
+/// as the hole (up to rounding). This rules out islands inside the hole itself.
+/// Hidden rings (see [`TracedRing::visible`]) nest normally and are
 /// then left out. Every ring is closed (`first == last`, at least 4 points). A hole without an
 /// enclosing exterior is an internal tracing bug and is reported, never silently dropped.
 pub(crate) fn nest_rings(rings: Vec<TracedRing>) -> Result<Vec<Polygon>, Error> {
@@ -709,18 +710,38 @@ fn nested_polygons(rings: Vec<TracedRing>) -> Result<impl Iterator<Item = Polygo
     // Sort exteriors ascending by area so each hole matches the tightest enclosing island first.
     exteriors.sort_by(|a, b| a.1.area2.total_cmp(&b.1.area2));
 
+    // Signed zero preserves winding but cannot distinguish concentric rings.
+    // Unsigned world areas have the same ordering as their IEEE 754 bit patterns.
+    let collapsed = exteriors.partition_point(|e| e.1.area2 == 0.0);
+    exteriors[..collapsed]
+        .sort_by_cached_key(|e| shoelace_2x_exact_f64(&e.0.exterior).0.abs().to_bits());
+
     let index = BboxIndex::new(exteriors.iter().map(|e| e.2).collect());
     let mut candidates: Vec<usize> = Vec::new();
     for mut hole in holes {
-        let [x, y] = interior_point(&hole.grid);
-        let min_area2 = -hole.area2 - hole.noise;
-        // Candidates are exactly the exteriors whose bbox contains the point; scanning them in
-        // ascending sorted index reproduces the smallest-area-first linear scan.
-        index.query([x, y], &mut candidates);
+        // The grid bbox test is inclusive, even for a ring rounded to one node.
+        // In that case a vertex is a valid lookup key, but not a containment probe.
+        let probe = if hole.area2 == 0.0 {
+            hole.grid[0]
+        } else {
+            interior_point(&hole.grid)
+        };
+        index.query(probe, &mut candidates);
         candidates.sort_unstable();
+        let mut world_hole = None;
         let owner = candidates.iter().copied().find(|&i| {
-            let ext = &exteriors[i].1;
-            ext.area2 + ext.noise >= min_area2 && point_in_ring_2d([x, y], &ext.grid)
+            let (poly, ext, _) = &exteriors[i];
+            if hole.area2 == 0.0 || ext.area2 == 0.0 {
+                let (point, area) = *world_hole.get_or_insert_with(|| {
+                    (
+                        interior_point(&hole.world),
+                        shoelace_2x_exact_f64(&hole.world).0.abs(),
+                    )
+                });
+                return shoelace_2x_exact_f64(&poly.exterior).0.abs() >= area
+                    && point_in_ring_2d(point, &poly.exterior);
+            }
+            ext.area2 + ext.noise >= -hole.area2 - hole.noise && point_in_ring_2d(probe, &ext.grid)
         });
         let Some(owner) = owner else {
             return Err(Error::Topology("hole has no enclosing exterior ring"));

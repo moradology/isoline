@@ -485,7 +485,8 @@ pub(crate) fn load_open_finite_ring(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>) 
 /// Accepts open or closed rings; non-finite (`NaN` / `±inf`) vertices are skipped. Boundary
 /// crossings are computed with exact-scaling arithmetic, so long-span and extreme-magnitude
 /// segments do not overflow or cancel. Returns an open ring (no repeated closing vertex), or an
-/// empty `Vec` if the ring is degenerate or lies entirely outside `rect`.
+/// empty `Vec` if the ring is degenerate or lies entirely outside `rect`. A clipped result
+/// with zero signed area, including contact at only a point or along an edge, is empty.
 ///
 /// ```
 /// let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]];
@@ -589,6 +590,12 @@ mod tests {
         assert!(clip_ring(&triangle, [0.0, -1.0, 1.0, 0.0]).is_empty());
         let line = [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]];
         assert!(clip_ring(&line, [0.0, 0.0, 2.0, 2.0]).is_empty());
+    }
+
+    #[test]
+    fn clip_ring_discards_closed_collinear_ring() {
+        let ring = [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [0.0, 0.0]];
+        assert!(clip_ring(&ring, [0.0, 0.0, 2.0, 2.0]).is_empty());
     }
 
     #[test]
