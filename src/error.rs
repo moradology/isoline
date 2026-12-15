@@ -59,7 +59,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Grid(err) => err.fmt(f),
+            Self::Grid(_) => f.write_str("grid construction failed"),
             Self::NonFiniteLevel { index } => write!(f, "level at index {index} is not finite"),
             Self::UnsortedBreaks { index } => write!(
                 f,
@@ -102,13 +102,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grid_error_preserves_source_and_message() {
+    fn grid_error_has_distinct_message_and_preserves_source() {
         let grid = crate::GridError::NonFiniteBbox {
             bbox: [f64::NAN, 0., 1., 1.],
         };
         assert_eq!(grid, grid.clone());
         let err = Error::from(grid.clone());
-        assert_eq!(err.to_string(), grid.to_string());
+        assert_eq!(err.to_string(), "grid construction failed");
+        assert_ne!(err.to_string(), grid.to_string());
         assert_eq!(
             std::error::Error::source(&err).unwrap().downcast_ref(),
             Some(&grid)

@@ -231,7 +231,8 @@ impl std::fmt::Display for Bbox {
 
 /// Validation error returned by the [`NodeGrid`] and [`CellGrid`] constructors.
 ///
-/// Floating-point fields compare by bit pattern, including NaN payloads and signed zeros.
+/// Floating-point fields use numeric equality, so signed zeros compare equal.
+/// All NaNs compare equal regardless of sign or payload.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum GridError {
@@ -287,6 +288,10 @@ pub enum GridError {
     },
 }
 
+fn float_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
 impl PartialEq for GridError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -330,13 +335,10 @@ impl PartialEq for GridError {
                     step_x: other_step_x,
                     step_y: other_step_y,
                 },
-            ) => {
-                step_x.to_bits() == other_step_x.to_bits()
-                    && step_y.to_bits() == other_step_y.to_bits()
-            }
+            ) => float_eq(*step_x, *other_step_x) && float_eq(*step_y, *other_step_y),
             (Self::NonFiniteBbox { bbox: a }, Self::NonFiniteBbox { bbox: b })
             | (Self::EmptyExtent { bbox: a }, Self::EmptyExtent { bbox: b }) => {
-                a.map(f64::to_bits) == b.map(f64::to_bits)
+                a.iter().zip(b).all(|(&x, &y)| float_eq(x, y))
             }
             _ => false,
         }
