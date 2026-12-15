@@ -148,6 +148,13 @@ MVT returns `mvt::MvtError`: `Layer::new` and `Layer::with_extent` validate non-
 
 No GeoTIFF I/O, no CRS reprojection, and no MVT decoder. If you only need standalone marching squares into GeoJSON, `contour` is simpler. If you only need general MVT encoding without raster extraction, use an MVT crate directly.
 
+## Verification
+
+Unit tests exhaustively check the Rust marching-squares and isoband topology directly:
+
+- **Contour cell & pair topology** (`contours::tests::exhaustive_level_segments_topology`): across all 16 corner masks and both saddle polarities, every emitted segment joins distinct edges, each edge is used once iff its corners straddle the threshold, and across all 256 horizontal and 256 vertical adjacent-cell pairs shared interior crossings match in opposite directions.
+- **Isoband cell & pair topology** (`isobands::tests::exhaustive_isoband_cell_and_pair_topology`): across all 81 single-cell band patterns and all 729 horizontal + 729 vertical adjacent-cell pairs through `NodeGrid::isobands`, every emitted polygon closes cleanly with CCW exteriors and CW holes.
+
 ## Testing
 
 `cargo test` runs unit, integration, and README doctests. Maintainer-only oracle and release checks live in [RELEASING.md](https://github.com/moradology/isoline/blob/main/RELEASING.md).

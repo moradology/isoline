@@ -810,3 +810,52 @@ fn collapsed_holes_choose_the_smallest_enclosing_world_ring() {
         assert_eq!(poly.holes[0][0][0], outer - 1.0);
     }
 }
+
+#[test]
+fn exhaustive_isoband_cell_and_pair_topology() {
+    let levels = [0.0_f64, 1.5, 3.0];
+    let check_grid = |w: usize, h: usize, vals: &[f64]| {
+        let grid =
+            NodeGrid::vertices([0.0, 0.0, (w - 1) as f64, (h - 1) as f64], w, h, vals).unwrap();
+        let bands = grid.isobands(&[1.0, 2.0]).unwrap();
+        for band in &bands {
+            for poly in &band.polygons {
+                assert!(poly.exterior.len() >= 4, "short exterior for {vals:?}");
+                assert_eq!(poly.exterior.first(), poly.exterior.last());
+                assert!(
+                    shoelace_2x_with_bound(&poly.exterior).0 > 0.0,
+                    "exterior not CCW for {vals:?}"
+                );
+                for hole in &poly.holes {
+                    assert!(hole.len() >= 4, "short hole for {vals:?}");
+                    assert_eq!(hole.first(), hole.last());
+                    assert!(
+                        shoelace_2x_with_bound(hole).0 < 0.0,
+                        "hole not CW for {vals:?}"
+                    );
+                }
+            }
+        }
+    };
+
+    // All 3^4 = 81 single-cell band class patterns.
+    for mut code in 0..81usize {
+        let mut vals = [0.0; 4];
+        for v in &mut vals {
+            *v = levels[code % 3];
+            code /= 3;
+        }
+        check_grid(2, 2, &vals);
+    }
+
+    // All 3^6 = 729 horizontal (3x2) and 729 vertical (2x3) adjacent-cell band pairs.
+    for mut code in 0..729usize {
+        let mut vals = [0.0; 6];
+        for v in &mut vals {
+            *v = levels[code % 3];
+            code /= 3;
+        }
+        check_grid(3, 2, &vals);
+        check_grid(2, 3, &vals);
+    }
+}
