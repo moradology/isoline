@@ -82,6 +82,44 @@ The grid type decides how values relate to the bbox, so a raster can't be passed
 
 `bbox` accepts either a named `Bbox::new(min_x, min_y, max_x, max_y)` or a positional `[min_x, min_y, max_x, max_y]` array. `values` is row-major and north-up, borrowed (`&[T]`, `&Vec<T>`, `&[T; N]`) or owned (`Vec<T>`, `Box<[T]>`, `Cow<[T]>`) with `f64` or zero-copy `f32` backing. All validation runs once, at construction, and returns a typed `GridError`. Both grid types expose `.bbox()` and `.finite_min_max()`.
 
+## Borrowed nodata and streaming output
+
+`NodeGrid` and `CellGrid` accept an exact sample-type sentinel and a borrowed byte mask.
+A zero byte, a sentinel match, or any non-finite value excludes the sample from
+`finite_min_max` and extraction. A missing node excludes every touching quad.
+A missing pixel excludes just that pixel from polygonization. `values()` returns the original buffer.
+
+```rust
+use isoline::NodeGrid;
+
+let dem = [0_f32, 2., -9999., 0., 2., 3.];
+let mask = [255, 255, 255, 255, 255, 0];
+let grid = NodeGrid::pixel_centers_f32([0., 0., 3., 2.], 3, 2, &dem)?
+    .with_nodata(-9999.)
+    .with_validity(&mask)?;
+let mut segments = 0;
+grid.visit_contours(&[1.], |level, points| {
+    for edge in points.windows(2) {
+        assert_eq!((level, edge[0], edge[1]), (1., [1., 0.5], [1., 1.5]));
+        segments += 1;
+    }
+})?;
+assert_eq!(segments, 1);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`visit_contours` emits one complete line or closed ring at a time in extraction order.
+It retains one level's segment graph and a chunk range index for multi-level requests.
+Reuse `ContourScratch::default()` with `scratch.visit(&grid, &levels, limits, emit)` across tiles.
+`visit_isobands` emits `(lower, upper, &Polygon)` after nesting one band at a time.
+The visitors validate thresholds up front. A later resource or topology error can leave
+the sink with a prefix of the output.
+
+Run `cargo bench --bench borrowed` for paired median throughput and peak live heap
+above the source raster, including scratch creation. The owned case copies the raster,
+replaces the sentinel with NaN, and collects contours. Both cases count output vertices.
+For Criterion statistics run `cargo bench --manifest-path benches/criterion/Cargo.toml --target-dir target --bench borrowed`.
+
 ## Winding order
 
 All polygons produced by `isobands` and `polygonize` are closed (`first == last`) and follow the **RFC 7946 right-hand rule** in north-up (Y-up) world coordinates: counter-clockwise exteriors and clockwise holes. `geo-types` conversions preserve this winding directly; `Polygon::orient_ccw()` / `into_ccw()` enforces it on externally constructed polygons. The MVT encoder reorients rings into MVT 2.1 Y-down winding automatically.

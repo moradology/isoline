@@ -29,9 +29,8 @@ pub(crate) fn polygonize<T: Scalar>(
 
     // Classify pixels on the fly (no `O(W * H)` side table allocated before the budget is
     // charged): finite in-range values round to their `i64` class, everything else is nodata.
-    let values = &grid.values;
     let class_at = |i: usize| -> Option<i64> {
-        let v = values[i].to_f64();
+        let v = grid.sample(i);
         (v.is_finite() && v >= (i64::MIN as f64) && v < -(i64::MIN as f64))
             .then(|| v.round() as i64)
     };

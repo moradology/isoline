@@ -35,3 +35,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 [[example]]
 name = "mvt_oracle"
 required-features = ["mvt"]
+
+[[bench]]
+name = "borrowed"
+harness = false

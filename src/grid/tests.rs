@@ -386,3 +386,42 @@ fn levels_every_caps_level_count_without_allocating() {
         "level count exceeds cap (3)"
     );
 }
+
+#[test]
+fn validity_borrows_both_buffers_and_filters_before_range_reduction() {
+    let values = [-9.25f32, 1., 2., 103., f32::NAN, f32::INFINITY];
+    let mask = [255, 1, 2, 0, 1, 1];
+    let grid = NodeGrid::vertices_f32([0., 0., 2., 1.], 3, 2, &values)
+        .unwrap()
+        .with_validity(&mask)
+        .unwrap()
+        .with_nodata(-9.25);
+    assert!(std::ptr::eq(grid.values(), &values[..]));
+    assert!(std::ptr::eq(grid.raster.validity.unwrap(), &mask[..]));
+    assert_eq!(grid.finite_min_max(), Some((1., 2.)));
+    assert_eq!(grid.levels_every(1.).unwrap(), [1., 2.]);
+    assert_eq!(grid.with_validity(&[0; 6]).unwrap().finite_min_max(), None);
+}
+
+#[test]
+fn masks_must_cover_exactly_one_byte_per_sample() {
+    let bbox = [0., 0., 1., 1.];
+    for len in [0, 3, 5] {
+        let mask = vec![1; len];
+        let err = GridError::MaskLengthMismatch { len, expected: 4 };
+        assert_eq!(
+            NodeGrid::vertices(bbox, 2, 2, vec![1.; 4])
+                .unwrap()
+                .with_validity(&mask)
+                .unwrap_err(),
+            err
+        );
+        assert_eq!(
+            CellGrid::new(bbox, 2, 2, vec![1.; 4])
+                .unwrap()
+                .with_validity(&mask)
+                .unwrap_err(),
+            err
+        );
+    }
+}

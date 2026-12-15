@@ -254,6 +254,13 @@ pub enum GridError {
         /// Requested height.
         height: usize,
     },
+    /// The validity mask must contain one byte per sample.
+    MaskLengthMismatch {
+        /// Supplied byte count.
+        len: usize,
+        /// Number of samples.
+        expected: usize,
+    },
     /// A bbox coordinate is `NaN` or infinite.
     NonFiniteBbox {
         /// Offending `[minx, miny, maxx, maxy]`.
@@ -292,6 +299,9 @@ impl std::fmt::Display for GridError {
             Self::LengthMismatch { len, width, height } => {
                 write!(f, "grid value length {len} != {width} * {height}")
             }
+            Self::MaskLengthMismatch { len, expected } => {
+                write!(f, "validity mask length {len} != {expected}")
+            }
             Self::NonFiniteBbox { bbox } => write!(f, "grid bbox {bbox:?} is not finite"),
             Self::EmptyExtent { bbox } => write!(
                 f,
@@ -323,6 +333,8 @@ pub(crate) struct Raster<'a, T: Scalar = f64> {
     /// Column / row index lying on the far bbox edge (`usize::MAX` if none, e.g. pixel centres).
     far_idx: [usize; 2],
     pub(crate) values: Cow<'a, [T]>,
+    nodata: Option<f64>,
+    validity: Option<&'a [u8]>,
 }
 
 /// How grid points relate to the bbox; each registration has its own construction rule.
@@ -493,6 +505,8 @@ impl<'a, T: Scalar> Raster<'a, T> {
             step_y: -dy,
             far_idx,
             values,
+            nodata: None,
+            validity: None,
         })
     }
 
@@ -513,11 +527,41 @@ impl<'a, T: Scalar> Raster<'a, T> {
         ]
     }
 
-    /// Finite `(min, max)` across all values, or `None` if every value is non-finite.
+    fn with_validity(mut self, mask: &'a [u8]) -> Result<Self, GridError> {
+        if mask.len() != self.values.len() {
+            return Err(GridError::MaskLengthMismatch {
+                len: mask.len(),
+                expected: self.values.len(),
+            });
+        }
+        self.validity = Some(mask);
+        Ok(self)
+    }
+
+    /// Map excluded samples to the same representation as a pre-masked raster.
+    #[inline]
+    pub(crate) fn sample(&self, i: usize) -> f64 {
+        let v = self.values[i].to_f64();
+        if self.nodata == Some(v) || self.validity.is_some_and(|mask| mask[i] == 0) {
+            f64::NAN
+        } else {
+            v
+        }
+    }
+
+    #[inline]
+    pub(crate) fn corners(&self, i: usize) -> [f64; 4] {
+        [
+            self.sample(i),
+            self.sample(i + 1),
+            self.sample(i + self.width + 1),
+            self.sample(i + self.width),
+        ]
+    }
+
     pub(crate) fn finite_min_max(&self) -> Option<(f64, f64)> {
-        self.values
-            .iter()
-            .map(|v| v.to_f64())
+        (0..self.values.len())
+            .map(|i| self.sample(i))
             .filter(|v| v.is_finite())
             .fold(None, |acc, v| match acc {
                 None => Some((v, v)),
@@ -650,7 +694,24 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
         &self.raster.values
     }
 
-    /// Finite `(min, max)` across all nodes, or `None` if every node is non-finite.
+    /// Exclude samples equal to this sentinel in addition to non-finite and masked samples.
+    /// Replaces any previous sentinel. The original [values](Self::values) are unchanged.
+    #[must_use]
+    pub fn with_nodata(mut self, value: T) -> Self {
+        self.raster.nodata = Some(value.to_f64());
+        self
+    }
+
+    /// Borrow a row-major validity mask, replacing any previous mask. Zero excludes a
+    /// sample, any nonzero byte permits it unless non-finite or equal to the sentinel.
+    /// Returns [`GridError::MaskLengthMismatch`] unless there is one byte per sample.
+    pub fn with_validity(self, mask: &'a [u8]) -> Result<Self, GridError> {
+        Ok(Self {
+            raster: self.raster.with_validity(mask)?,
+        })
+    }
+
+    /// Finite `(min, max)` across valid samples, or `None` if none remain.
     pub fn finite_min_max(&self) -> Option<(f64, f64)> {
         self.raster.finite_min_max()
     }
@@ -757,6 +818,54 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
         crate::contours::march(&self.raster, levels, limits)
     }
 
+    /// Call `emit(level, points)` for each polyline in [`Self::contours`] order.
+    /// Rings repeat their first point. Scratch is reused across lines and levels.
+    /// Uses default limits. See [`Self::visit_contours_with_limits`] for error behavior.
+    pub fn visit_contours(
+        &self,
+        levels: &[f64],
+        emit: impl FnMut(f64, &[[f64; 2]]),
+    ) -> Result<(), Error> {
+        self.visit_contours_with_limits(levels, Limits::default(), emit)
+    }
+
+    /// Like [`Self::visit_contours`] with explicit limits across the entire call.
+    /// Non-finite levels fail before any callbacks. A limit error may follow successful
+    /// callbacks, but no partial line is delivered. For reuse across grids see [`crate::ContourScratch`].
+    pub fn visit_contours_with_limits(
+        &self,
+        levels: &[f64],
+        limits: Limits,
+        emit: impl FnMut(f64, &[[f64; 2]]),
+    ) -> Result<(), Error> {
+        crate::ContourScratch::default().visit(self, levels, limits, emit)
+    }
+
+    /// Call `emit(lower, upper, polygon)` in [`Self::isobands`] order with default limits.
+    /// Ring nesting requires one band's geometry at a time. See
+    /// [`Self::visit_isobands_with_limits`] for error behavior.
+    pub fn visit_isobands(
+        &self,
+        breaks: &[f64],
+        emit: impl FnMut(f64, f64, &crate::Polygon),
+    ) -> Result<(), Error> {
+        self.visit_isobands_with_limits(breaks, Limits::default(), emit)
+    }
+
+    /// Like [`Self::visit_isobands`] with explicit limits across the entire call.
+    /// Invalid breaks fail before any callbacks. Limit or topology errors can follow
+    /// successful callbacks, but no partial polygon is delivered.
+    pub fn visit_isobands_with_limits(
+        &self,
+        breaks: &[f64],
+        limits: Limits,
+        mut emit: impl FnMut(f64, f64, &crate::Polygon),
+    ) -> Result<(), Error> {
+        crate::isobands::visit(&self.raster, breaks, limits, |lo, hi, poly| {
+            emit(lo, hi, &poly)
+        })
+    }
+
     /// Filled bands `[breaks[i], breaks[i + 1])` as polygons with nested holes, in world
     /// coordinates, using [`Limits::default()`]. Threshold ties belong to the upper band.
     ///
@@ -858,7 +967,24 @@ impl<'a, T: Scalar> CellGrid<'a, T> {
         &self.raster.values
     }
 
-    /// Finite `(min, max)` across all cells, or `None` if every cell is non-finite.
+    /// Exclude samples equal to this sentinel in addition to non-finite and masked samples.
+    /// Replaces any previous sentinel. The original [values](Self::values) are unchanged.
+    #[must_use]
+    pub fn with_nodata(mut self, value: T) -> Self {
+        self.raster.nodata = Some(value.to_f64());
+        self
+    }
+
+    /// Borrow a row-major validity mask, replacing any previous mask. Zero excludes a
+    /// sample, any nonzero byte permits it unless non-finite or equal to the sentinel.
+    /// Returns [`GridError::MaskLengthMismatch`] unless there is one byte per sample.
+    pub fn with_validity(self, mask: &'a [u8]) -> Result<Self, GridError> {
+        Ok(Self {
+            raster: self.raster.with_validity(mask)?,
+        })
+    }
+
+    /// Finite `(min, max)` across valid samples, or `None` if none remain.
     pub fn finite_min_max(&self) -> Option<(f64, f64)> {
         self.raster.finite_min_max()
     }
