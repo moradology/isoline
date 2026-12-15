@@ -148,6 +148,18 @@ MVT returns `mvt::MvtError`: `Layer::new` and `Layer::with_extent` validate non-
 
 No GeoTIFF I/O, no CRS reprojection, and no MVT decoder. If you only need standalone marching squares into GeoJSON, `contour` is simpler. If you only need general MVT encoding without raster extraction, use an MVT crate directly.
 
+## Verification
+
+Lean 4 proves that each contour segment joins distinct edges. A cell uses an edge
+exactly once when one corner is below the level and the other is at or above it.
+Otherwise it leaves the edge unused. For either saddle choice, two valid neighboring
+cells contribute one segment each at a shared crossing. For all 81 isoband corner patterns, the lower
+and upper crossings match in opposite directions across shared edges.
+
+The [proofs](https://github.com/moradology/isoline/tree/main/proofs/lean) cover
+standalone mathematical models written by hand. They are not mechanically extracted
+from Rust.
+
 ## Testing
 
 `cargo test` runs unit, integration, and README doctests. Maintainer-only oracle and release checks live in [RELEASING.md](https://github.com/moradology/isoline/blob/main/RELEASING.md).
