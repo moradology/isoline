@@ -46,6 +46,7 @@ impl Limits {
 
     /// Cap output at `max` vertices, with an edge budget of `max * 8`.
     #[inline]
+    #[must_use]
     pub const fn vertices(max: usize) -> Self {
         Self {
             max_vertices: max,

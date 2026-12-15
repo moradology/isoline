@@ -480,7 +480,8 @@ pub(crate) fn load_open_finite_ring(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>) 
 }
 
 /// Clip a polygon ring to the axis-aligned rectangle `rect = [min_x, min_y, max_x, max_y]` with
-/// the Sutherland-Hodgman algorithm.
+/// the Sutherland-Hodgman algorithm. Accepts a [`crate::Bbox`] or an array.
+/// Inverted bounds, zero spans and NaN bounds return an empty ring.
 ///
 /// Accepts open or closed rings; non-finite (`NaN` / `±inf`) vertices are skipped. Boundary
 /// crossings are computed with exact-scaling arithmetic, so long-span and extreme-magnitude
@@ -494,7 +495,12 @@ pub(crate) fn load_open_finite_ring(ring: &[[f64; 2]], out: &mut Vec<[f64; 2]>) 
 /// assert_eq!(clipped.len(), 4);
 /// assert!(isoline::clip_ring(&square, [10.0, 10.0, 20.0, 20.0]).is_empty());
 /// ```
-pub fn clip_ring(ring: &[[f64; 2]], rect: [f64; 4]) -> Vec<[f64; 2]> {
+#[must_use]
+pub fn clip_ring(ring: &[[f64; 2]], rect: impl Into<crate::Bbox>) -> Vec<[f64; 2]> {
+    let rect = rect.into().to_array();
+    if !(rect[0] < rect[2] && rect[1] < rect[3]) {
+        return Vec::new();
+    }
     let mut input = Vec::with_capacity(ring.len() + 4);
     load_open_finite_ring(ring, &mut input);
     if input.is_empty() {
@@ -610,6 +616,12 @@ mod tests {
     fn clip_ring_basic_and_closed_input() {
         let cw = [[0.0, 0.0], [0.0, 2.0], [2.0, 2.0], [2.0, 0.0], [0.0, 0.0]];
         let clipped = clip_ring(&cw, [0.5, 0.5, 1.5, 1.5]);
+        assert_eq!(
+            clipped,
+            clip_ring(&cw, crate::Bbox::new(0.5, 0.5, 1.5, 1.5))
+        );
+        assert!(clip_ring(&cw, [1., 0., 0., 1.]).is_empty());
+        assert!(clip_ring(&cw, [0., f64::NAN, 1., 1.]).is_empty());
         assert_eq!(clipped.len(), 4);
         assert!((shoelace_2x_f64(&clipped).abs() - 2.0).abs() < 1e-12);
         assert!(clip_ring(&cw, [10.0, 10.0, 20.0, 20.0]).is_empty());

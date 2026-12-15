@@ -1139,3 +1139,18 @@ fn in_world_rejects_bad_bbox_and_reports_clipped_as_false() {
     assert!(!w.push(None, &Contour::default(), []));
     assert!(layer.is_empty());
 }
+
+#[test]
+fn small_integer_and_string_conversions() {
+    use std::borrow::Cow;
+    assert_eq!(Value::from(u8::MAX), Value::Uint(255));
+    assert_eq!(Value::from(u16::MAX), Value::Uint(65535));
+    assert_eq!(Value::from(i8::MIN), Value::Sint(-128));
+    assert_eq!(Value::from(i16::MIN), Value::Sint(-32768));
+    assert_eq!(Value::from(1_i16), Value::Int(1));
+    let s = String::from("road");
+    let expected = Value::String(s.clone());
+    assert_eq!(Value::from(&s), expected);
+    assert_eq!(Value::from(Cow::Borrowed(s.as_str())), expected);
+    assert_eq!(Value::from(Cow::Owned(s)), expected);
+}

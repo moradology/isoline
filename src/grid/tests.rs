@@ -469,3 +469,8 @@ fn masks_must_cover_exactly_one_byte_per_sample() {
         );
     }
 }
+
+#[test]
+fn default_bbox_is_zero() {
+    assert_eq!(Bbox::default(), [0.0; 4]);
+}

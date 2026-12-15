@@ -159,6 +159,48 @@ impl From<String> for Value {
     }
 }
 
+impl From<&String> for Value {
+    #[inline]
+    fn from(v: &String) -> Self {
+        Self::String(v.clone())
+    }
+}
+
+impl From<std::borrow::Cow<'_, str>> for Value {
+    #[inline]
+    fn from(v: std::borrow::Cow<'_, str>) -> Self {
+        Self::String(v.into_owned())
+    }
+}
+
+impl From<i8> for Value {
+    #[inline]
+    fn from(v: i8) -> Self {
+        Self::from(i64::from(v))
+    }
+}
+
+impl From<i16> for Value {
+    #[inline]
+    fn from(v: i16) -> Self {
+        Self::from(i64::from(v))
+    }
+}
+
+impl From<u8> for Value {
+    #[inline]
+    fn from(v: u8) -> Self {
+        Self::from(u64::from(v))
+    }
+}
+
+impl From<u16> for Value {
+    #[inline]
+    fn from(v: u16) -> Self {
+        Self::from(u64::from(v))
+    }
+}
+
 impl From<f32> for Value {
     #[inline]
     fn from(v: f32) -> Self {
@@ -1054,6 +1096,7 @@ pub fn encode_tile_into(layers: &[Layer], out: &mut Vec<u8>) -> Result<(), MvtEr
 ///
 /// [`MvtError::EmptyLayerName`] or [`MvtError::DuplicateLayerName`]; MVT 2.1 requires every
 /// layer in a tile to have a unique, non-empty name.
+#[must_use = "use the encoded tile bytes or handle the encoding error"]
 pub fn encode_tile(layers: &[Layer]) -> Result<Vec<u8>, MvtError> {
     let mut out = if layers.is_empty() {
         Vec::new()

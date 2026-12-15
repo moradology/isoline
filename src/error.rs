@@ -26,10 +26,12 @@ impl std::fmt::Display for Resource {
 /// [`NodeGrid::isobands`](crate::NodeGrid::isobands) and
 /// [`CellGrid::polygonize`](crate::CellGrid::polygonize).
 ///
-/// Grid construction errors are reported separately as [`GridError`](crate::GridError).
+/// Grid constructors return [`crate::GridError`], which `?` converts to [`Error::Grid`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    /// Grid construction failed.
+    Grid(crate::GridError),
     /// The level or break at `index` is `NaN` or infinite.
     NonFiniteLevel {
         /// Position in the `levels` / `breaks` slice.
@@ -57,6 +59,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Grid(err) => err.fmt(f),
             Self::NonFiniteLevel { index } => write!(f, "level at index {index} is not finite"),
             Self::UnsortedBreaks { index } => write!(
                 f,
@@ -71,7 +74,20 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl From<crate::GridError> for Error {
+    fn from(err: crate::GridError) -> Self {
+        Self::Grid(err)
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Grid(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 /// Reject non-finite levels before any work is done.
 pub(crate) fn check_finite(levels: &[f64]) -> Result<(), Error> {
@@ -84,6 +100,21 @@ pub(crate) fn check_finite(levels: &[f64]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_error_preserves_source_and_message() {
+        let grid = crate::GridError::NonFiniteBbox {
+            bbox: [f64::NAN, 0., 1., 1.],
+        };
+        assert_eq!(grid, grid.clone());
+        let err = Error::from(grid.clone());
+        assert_eq!(err.to_string(), grid.to_string());
+        assert_eq!(
+            std::error::Error::source(&err).unwrap().downcast_ref(),
+            Some(&grid)
+        );
+        assert_eq!(err, Error::Grid(grid));
+    }
 
     fn assert_error<T: std::error::Error + Send + Sync + 'static>() {}
 
