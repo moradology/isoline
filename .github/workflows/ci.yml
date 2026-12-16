@@ -120,7 +120,8 @@ jobs:
             echo "::error::cargo package includes excluded paths (see above)"
             exit 1
           fi
-          cargo package --allow-dirty --no-verify
+      - name: Build and verify the packaged crate
+        run: cargo package --allow-dirty
 
   fuzz-smoke:
     runs-on: ubuntu-24.04
