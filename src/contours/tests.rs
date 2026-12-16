@@ -262,12 +262,12 @@ fn edge_slots_preserves_indices_at_and_above_u32_max() {
     let at_u32_max = u32::MAX as usize;
     let above_u32_max = at_u32_max + 1;
 
-    let mut slots = EdgeSlots::new(at_u32_max);
-    assert_eq!(slots.single(), Some(at_u32_max));
+    let mut slots = EdgeSlots::default();
+    slots.push(at_u32_max);
+    assert_eq!(slots.as_slice(), [at_u32_max]);
 
     slots.push(above_u32_max);
-    assert_eq!(slots.single(), None);
-    assert_eq!(slots.0, [at_u32_max, above_u32_max]);
+    assert_eq!(slots.as_slice(), [at_u32_max, above_u32_max]);
 }
 
 #[test]

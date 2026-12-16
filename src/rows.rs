@@ -298,4 +298,175 @@ mod tests {
         }
         assert_eq!(streamed.is_ok(), whole.is_ok());
     }
+
+    // Rows takes f32 samples. Compare the complete, ordered output for each reflection
+    // with both in-memory sample types before checking the geometry itself.
+    fn check_reflections(
+        w: usize,
+        samples: &[f32],
+        breaks: &[f64],
+        check: impl Fn(&[Contour], &[Isoband], bool, bool),
+    ) {
+        let h = samples.len() / w;
+        let bbox = Bbox::new(0., 0., w as f64, h as f64);
+        for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+            let values: Vec<_> = (0..samples.len())
+                .map(|i| {
+                    let x = if flip_x { w - 1 - i % w } else { i % w };
+                    let y = if flip_y { h - 1 - i / w } else { i / w };
+                    samples[y * w + x]
+                })
+                .collect();
+            let stream = |op| {
+                let mut rows = Rows::new(bbox, w, h, op, Limits::default()).unwrap();
+                for row in values.chunks_exact(w) {
+                    rows.push(row).unwrap();
+                }
+                rows.finish().unwrap()
+            };
+            let Features::Contours(lines) = stream(Operation::Contours(vec![0.])) else {
+                unreachable!()
+            };
+            let Features::Isobands(bands) = stream(Operation::Isobands(breaks.to_vec())) else {
+                unreachable!()
+            };
+            let grid = NodeGrid::pixel_centers_f32(bbox, w, h, &values).unwrap();
+            let wide = values.iter().copied().map(f64::from).collect::<Vec<_>>();
+            let grid64 = NodeGrid::pixel_centers(bbox, w, h, wide).unwrap();
+            assert_eq!(lines, grid.contours(&[0.]).unwrap());
+            assert_eq!(lines, grid64.contours(&[0.]).unwrap());
+            assert_eq!(bands, grid.isobands(breaks).unwrap());
+            assert_eq!(bands, grid64.isobands(breaks).unwrap());
+            check(&lines, &bands, flip_x, flip_y);
+        }
+    }
+
+    fn check_ring(ring: &[[f64; 2]], area2: f64) {
+        assert_eq!(ring.first(), ring.last());
+        let vertices = &ring[..ring.len() - 1];
+        for (i, p) in vertices.iter().enumerate() {
+            assert!(!vertices[..i].contains(p), "repeated point in {ring:?}");
+        }
+        assert_eq!(crate::geom::shoelace_2x_f64(ring), area2);
+    }
+
+    #[test]
+    fn rounded_border_pinch_splits_band_88() {
+        for mid in [2f32.powi(-60), 0., 2f32.powi(-20)] {
+            let values = [-1., -1., -1., 1., mid, 1.];
+            check_reflections(3, &values, &[0., 2.], |lines, bands, _, flip_y| {
+                let pinch = [1.5, if flip_y { 1.5 } else { 0.5 }];
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].lines.len(), 1);
+                assert_eq!(bands.len(), 1);
+                let polys = &bands[0].polygons;
+                if mid == 2f32.powi(-20) {
+                    assert_ne!(lines[0].lines[0][1], pinch);
+                    assert_eq!(polys.len(), 1);
+                } else {
+                    assert_eq!(lines[0].lines[0][1], pinch);
+                    assert_eq!(polys.len(), 2, "{polys:?}");
+                    for poly in polys {
+                        assert!(poly.holes.is_empty());
+                        assert_eq!(poly.exterior.len(), 4);
+                        assert!(poly.exterior.contains(&pinch));
+                        check_ring(&poly.exterior, 0.5);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn rounded_ridge_cancels_opposite_edges_88() {
+        for mid in [2f32.powi(-60), 0., 2f32.powi(-20)] {
+            let values = [-1., -1., mid, mid, -1., -1.];
+            check_reflections(2, &values, &[-2., 0.], |lines, bands, _, _| {
+                assert_eq!(bands.len(), 1);
+                let polys = &bands[0].polygons;
+                if mid == 2f32.powi(-20) {
+                    assert_eq!(lines[0].lines.len(), 2);
+                    assert_ne!(lines[0].lines[0][0][1], lines[0].lines[1][0][1]);
+                    assert_eq!(polys.len(), 2);
+                } else {
+                    assert!(lines.is_empty(), "{lines:?}");
+                    assert_eq!(polys.len(), 1, "{polys:?}");
+                    assert!(polys[0].holes.is_empty());
+                    check_ring(&polys[0].exterior, 4.);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn rounded_ridges_cancel_across_sliding_row_windows_88() {
+        let mut samples = [-1.; 14];
+        samples[4..6].fill(2f32.powi(-60));
+        samples[8..10].fill(2f32.powi(-60));
+        check_reflections(2, &samples, &[-2., 0., 2.], |lines, bands, _, _| {
+            assert!(lines.is_empty());
+            assert_eq!(bands.len(), 1);
+            assert_eq!(bands[0].upper, 0.);
+            assert_eq!(bands[0].polygons.len(), 1);
+            let poly = &bands[0].polygons[0];
+            assert!(poly.holes.is_empty());
+            check_ring(&poly.exterior, 12.);
+        });
+    }
+
+    #[test]
+    fn nodata_pinch_splits_terminal_revisit_88() {
+        let samples = [-1., -1., -1., -1., 1., -1., -1., 0., -1., -1., 1., f32::NAN];
+        check_reflections(3, &samples, &[0., 2.], |lines, _, flip_x, flip_y| {
+            let pinch = [1.5, if flip_y { 2.5 } else { 1.5 }];
+            let end = [if flip_x { 2. } else { 1. }, if flip_y { 3.5 } else { 0.5 }];
+            assert_eq!(lines.len(), 1);
+            let lines = &lines[0].lines;
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            let ring = lines.iter().find(|l| l.first() == l.last()).unwrap();
+            assert_eq!(ring.len(), 5);
+            assert!(ring.contains(&pinch));
+            check_ring(ring, -1.5);
+            let open = lines.iter().find(|l| l.first() != l.last()).unwrap();
+            assert_eq!(
+                *open,
+                if flip_x ^ flip_y {
+                    [pinch, end]
+                } else {
+                    [end, pinch]
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn coincident_band_crossings_inside_an_edge_88() {
+        // Both thresholds cross the middle row at x=1 after rounding.
+        let samples = [-1., 1., -1e20, 1e20, -1., 1.];
+        check_reflections(2, &samples, &[-0.5, 0.5], |_, bands, _, _| {
+            assert_eq!(bands.len(), 1);
+            assert_eq!(bands[0].polygons.len(), 2);
+            for poly in &bands[0].polygons {
+                assert!(poly.holes.is_empty());
+                assert_eq!(poly.exterior.len(), 4);
+                assert!(poly.exterior.contains(&[1., 1.5]));
+                check_ring(&poly.exterior, 0.5);
+            }
+        });
+    }
+
+    #[test]
+    fn four_saddles_round_to_one_corner_88() {
+        // A positive center times the opposite high value beats the
+        // negative diagonal product. All four saddles connect through the
+        // center, then the eight half-edges cancel in opposite pairs.
+        let high = 2f32.powi(70);
+        let samples = [high, -1., high, -1., 2f32.powi(-60), -1., high, -1., high];
+        check_reflections(3, &samples, &[0., 2.], |lines, bands, _, _| {
+            assert!(lines.is_empty());
+            assert_eq!(bands.len(), 1);
+            assert_eq!(bands[0].polygons.len(), 1);
+            check_ring(&bands[0].polygons[0].exterior, 4.);
+        });
+    }
 }
