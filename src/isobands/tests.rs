@@ -178,10 +178,9 @@ fn exteriors_are_ccw_and_holes_cw_in_world_space_rfc7946() {
 }
 
 #[test]
-fn collapsed_band_nests_each_hole_in_its_coincident_exterior() {
-    // Concentric rings of 0/1 with breaks so close to 0 that both band boundaries round onto
-    // the grid nodes: each ring's hole coincides exactly with an exterior. Every hole must
-    // land in that exterior (net area 0), independent of the north-up world orientation.
+fn collapsed_band_cancels_coincident_boundaries_and_keeps_resolvable_sliver() {
+    // Concentric 0/1 rings. Both thresholds round to the same corners except
+    // along x=0 and y=0. Coincident shells and holes must cancel (#88).
     let n = 8;
     let vals: Vec<f64> = (0..n * n)
         .map(|i| {
@@ -199,12 +198,13 @@ fn collapsed_band_nests_each_hole_in_its_coincident_exterior() {
         .isobands_with_limits(&breaks, Limits::UNLIMITED)
         .unwrap();
     let thin = &bands[1];
-    assert!(!thin.polygons.is_empty());
-    for poly in &thin.polygons {
-        let net: f64 = shoelace_2x_f64(&poly.exterior)
-            + poly.holes.iter().map(|h| shoelace_2x_f64(h)).sum::<f64>();
-        assert_eq!(net, 0.0, "{poly:?}");
-    }
+    assert_eq!(thin.polygons.len(), 1);
+    let sliver = &thin.polygons[0];
+    assert!(sliver.holes.is_empty());
+    // Two length-5 strips, two half-width end triangles and the diagonal
+    // corner (width minus a negligible quadratic correction).
+    let width = breaks[2] - breaks[1];
+    assert_eq!(shoelace_2x_exact_f64(&sliver.exterior).0, 24.0 * width);
 }
 
 #[test]
@@ -694,9 +694,9 @@ fn issue_46_immediate_cancellation_reclaims_empty_adj_buckets() {
 }
 
 #[test]
-fn spike_dedup_filters_world_ring_only_keeping_hole_nesting() {
-    // Extreme fill collapses nodes onto one world point; dedup must not alter the grid ring used
-    // for area sign / nesting (previously: Topology("hole has no enclosing exterior ring")).
+fn rounded_band_pinch_retains_both_world_triangles() {
+    // Both boundaries round to (1,1). A single polygon would visit that
+    // point twice. Keep both lobes, even the one with a sub-pixel base.
     let grid = NodeGrid::vertices(
         [0., 0., 1., 3.],
         2,
@@ -705,8 +705,20 @@ fn spike_dedup_filters_world_ring_only_keeping_hole_nesting() {
     )
     .unwrap();
     let bands = grid.isobands(&[0.3, 0.6]).expect("must not fail topology");
-    let polys: usize = bands.iter().map(|b| b.polygons.len()).sum();
-    assert_eq!(polys, 1);
+    let polys = &bands[0].polygons;
+    assert_eq!(polys.len(), 2);
+    for p in polys {
+        assert!(p.holes.is_empty());
+        assert_eq!(p.exterior.len(), 4);
+        assert!(p.exterior.contains(&[1.0, 1.0]));
+    }
+    let mut areas = polys
+        .iter()
+        .map(|p| shoelace_2x_exact_f64(&p.exterior).0)
+        .collect::<Vec<_>>();
+    areas.sort_by(f64::total_cmp);
+    let v = 0.1 + 0.2;
+    assert_eq!(areas, [0.3 / 1e20, (v - 0.3) / v]);
 }
 
 #[test]

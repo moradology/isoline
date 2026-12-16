@@ -5,32 +5,12 @@
 
 use std::collections::HashMap;
 
-use crate::contours::{CellEdge, EdgeAxis, EdgeKey, interp_edge, level_segments};
+use crate::contours::{CellEdge, TopoVertex, level_segments};
 use crate::error::check_finite;
 use crate::geom::{intersect_axis, shoelace_2x_exact_f64, shoelace_sign_f64};
 use crate::grid::{Raster, Scalar};
 use crate::limits::Budget;
 use crate::{Error, Isoband, Limits, Polygon};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum ThresholdKind {
-    Lo,
-    Hi,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum TopoVertex {
-    Corner {
-        row: u32,
-        col: u32,
-    },
-    Edge {
-        axis: EdgeAxis,
-        row: u32,
-        col: u32,
-        kind: ThresholdKind,
-    },
-}
 
 struct DirSeg {
     u: TopoVertex,
@@ -82,7 +62,7 @@ impl BandScratch {
         if u == v {
             return;
         }
-        // Cancel exact antiparallel half-edges (e.g. a threshold-tie segment snapped onto a
+        // Cancel exact antiparallel half-edges (e.g. a threshold segment rounded onto a
         // domain/nodata border or shared cell edge in the opposite direction) so zero-width
         // spikes never attach to adjacent polygons.
         if let Some(rev_list) = self.out_adj.get_mut(&v)
@@ -119,7 +99,7 @@ impl BandScratch {
 /// March filled `[breaks[i], breaks[i+1])` isobands across `grid`.
 ///
 /// The edge budget is charged with the peak number of directed band-boundary segments held in
-/// memory (including ones later canceled as exact antiparallel threshold ties but still
+/// memory (including ones later canceled as exact antiparallel edges but still
 /// stored), so noisy grids fail before the full segment graph is materialized. The vertex cap is charged only against
 /// the surviving output rings (closing vertex included), since canceled segments and collapsed
 /// spikes never reach the output.
@@ -199,86 +179,6 @@ pub(crate) fn collect<T: Scalar>(
     let cell_cols = w - 1;
     let cell_rows = grid.height - 1;
 
-    let edge_pt = |side: CellEdge,
-                   c: usize,
-                   r: usize,
-                   z: f64,
-                   kind: ThresholdKind,
-                   v0: f64,
-                   v1: f64|
-     -> (TopoVertex, [f64; 2], [f64; 2]) {
-        let (ek, p0, p1, g0, g1) = match side {
-            CellEdge::Top => (
-                EdgeKey {
-                    axis: EdgeAxis::H,
-                    row: r as u32,
-                    col: c as u32,
-                },
-                grid.node_xy(c, r),
-                grid.node_xy(c + 1, r),
-                [c as f64, r as f64],
-                [(c + 1) as f64, r as f64],
-            ),
-            CellEdge::Right => (
-                EdgeKey {
-                    axis: EdgeAxis::V,
-                    row: r as u32,
-                    col: (c + 1) as u32,
-                },
-                grid.node_xy(c + 1, r),
-                grid.node_xy(c + 1, r + 1),
-                [(c + 1) as f64, r as f64],
-                [(c + 1) as f64, (r + 1) as f64],
-            ),
-            CellEdge::Bottom => (
-                EdgeKey {
-                    axis: EdgeAxis::H,
-                    row: (r + 1) as u32,
-                    col: c as u32,
-                },
-                grid.node_xy(c, r + 1),
-                grid.node_xy(c + 1, r + 1),
-                [c as f64, (r + 1) as f64],
-                [(c + 1) as f64, (r + 1) as f64],
-            ),
-            CellEdge::Left => (
-                EdgeKey {
-                    axis: EdgeAxis::V,
-                    row: r as u32,
-                    col: c as u32,
-                },
-                grid.node_xy(c, r),
-                grid.node_xy(c, r + 1),
-                [c as f64, r as f64],
-                [c as f64, (r + 1) as f64],
-            ),
-        };
-        for (value, point, g) in [(v0, p0, g0), (v1, p1, g1)] {
-            if value == z {
-                return (
-                    TopoVertex::Corner {
-                        row: g[1] as u32,
-                        col: g[0] as u32,
-                    },
-                    point,
-                    g,
-                );
-            }
-        }
-        let p = interp_edge(p0, v0, p1, v1, z);
-        let g = interp_edge(g0, v0, g1, v1, z);
-        (
-            TopoVertex::Edge {
-                axis: ek.axis,
-                row: ek.row,
-                col: ek.col,
-                kind,
-            },
-            p,
-            g,
-        )
-    };
-
     for r in rows {
         let local = r - offset;
         let row0 = &grid.values[local * w..(local + 1) * w];
@@ -303,30 +203,16 @@ pub(crate) fn collect<T: Scalar>(
                 continue;
             }
 
+            let edge_pt = |side: CellEdge, z| side.crossing(grid, c, r, corners, z, lo);
+
             // Orient the lower and upper isolines in opposite directions to bound [lo, hi).
-            for (z, kind, above) in [
-                (lo, ThresholdKind::Lo, above_lo),
-                (hi, ThresholdKind::Hi, above_hi),
-            ] {
+            for (z, above) in [(lo, above_lo), (hi, above_hi)] {
                 let [tl_bit, tr_bit, br_bit, bl_bit] = above.map(u8::from);
                 let mask = (tl_bit << 3) | (tr_bit << 2) | (br_bit << 1) | bl_bit;
-                let point = |side| {
-                    let (v0, v1) = match side {
-                        CellEdge::Top => (tl, tr),
-                        CellEdge::Right => (tr, br),
-                        CellEdge::Bottom => (bl, br),
-                        CellEdge::Left => (tl, bl),
-                    };
-                    edge_pt(side, c, r, z, kind, v0, v1)
-                };
                 level_segments(mask, corners, z, |a, b| {
-                    let (from, to) = if kind == ThresholdKind::Lo {
-                        (a, b)
-                    } else {
-                        (b, a)
-                    };
-                    let (u, pu, gu) = point(from);
-                    let (v, pv, gv) = point(to);
+                    let (from, to) = if z == lo { (a, b) } else { (b, a) };
+                    let (u, pu, gu) = edge_pt(from, z);
+                    let (v, pv, gv) = edge_pt(to, z);
                     scratch.push_seg(u, v, pu, pv, gu, gv);
                 });
             }
@@ -341,7 +227,6 @@ pub(crate) fn collect<T: Scalar>(
                     (c + 1, r),
                     s_tl,
                     s_tr,
-                    (tl, tr),
                 ),
                 (
                     CellEdge::Right,
@@ -350,7 +235,6 @@ pub(crate) fn collect<T: Scalar>(
                     (c + 1, r + 1),
                     s_tr,
                     s_br,
-                    (tr, br),
                 ),
                 (
                     CellEdge::Bottom,
@@ -359,7 +243,6 @@ pub(crate) fn collect<T: Scalar>(
                     (c, r + 1),
                     s_br,
                     s_bl,
-                    (bl, br),
                 ),
                 (
                     CellEdge::Left,
@@ -368,11 +251,10 @@ pub(crate) fn collect<T: Scalar>(
                     (c, r),
                     s_bl,
                     s_tl,
-                    (tl, bl),
                 ),
             ];
 
-            for (side, is_border, (c0, r0), (c1, r1), s0, s1, (v0, v1)) in boundary_sides {
+            for (side, is_border, (c0, r0), (c1, r1), s0, s1) in boundary_sides {
                 if !is_border || (s0 == 0 && s1 == 0) || (s0 == 2 && s1 == 2) {
                     continue;
                 }
@@ -393,29 +275,29 @@ pub(crate) fn collect<T: Scalar>(
                 match (s0, s1) {
                     (1, 1) => scratch.push_seg(k0, k1, p0, p1, g0, g1),
                     (0, 1) => {
-                        let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
+                        let (el, pl, gl) = edge_pt(side, lo);
                         scratch.push_seg(el, k1, pl, p1, gl, g1);
                     }
                     (1, 0) => {
-                        let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
+                        let (el, pl, gl) = edge_pt(side, lo);
                         scratch.push_seg(k0, el, p0, pl, g0, gl);
                     }
                     (1, 2) => {
-                        let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
+                        let (eh, ph, gh) = edge_pt(side, hi);
                         scratch.push_seg(k0, eh, p0, ph, g0, gh);
                     }
                     (2, 1) => {
-                        let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
+                        let (eh, ph, gh) = edge_pt(side, hi);
                         scratch.push_seg(eh, k1, ph, p1, gh, g1);
                     }
                     (0, 2) => {
-                        let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
-                        let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
+                        let (el, pl, gl) = edge_pt(side, lo);
+                        let (eh, ph, gh) = edge_pt(side, hi);
                         scratch.push_seg(el, eh, pl, ph, gl, gh);
                     }
                     (2, 0) => {
-                        let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
-                        let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
+                        let (eh, ph, gh) = edge_pt(side, hi);
+                        let (el, pl, gl) = edge_pt(side, lo);
                         scratch.push_seg(eh, el, ph, pl, gh, gl);
                     }
                     _ => {}

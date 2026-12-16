@@ -154,6 +154,7 @@ Unit tests exhaustively check the Rust marching-squares and isoband topology dir
 
 - **Contour cell & pair topology** (`contours::tests::exhaustive_level_segments_topology`): across all 16 corner masks and both saddle polarities, every emitted segment joins distinct edges, each edge is used once iff its corners straddle the threshold, and across all 256 horizontal and 256 vertical adjacent-cell pairs shared interior crossings match in opposite directions.
 - **Isoband cell & pair topology** (`isobands::tests::exhaustive_isoband_cell_and_pair_topology`): across all 81 single-cell band patterns and all 729 horizontal + 729 vertical adjacent-cell pairs through `NodeGrid::isobands`, every emitted polygon closes cleanly with CCW exteriors and CW holes.
+- **Rounded crossings and nodata pinches** (`rows::tests`): reflected grids check that coincident crossings share a vertex, opposite edges cancel, and a loop returning to an open endpoint splits off. The tests compare complete ordered results from streaming `f32` rows and in-memory `f32` and `f64` grids.
 
 ## Testing
 
