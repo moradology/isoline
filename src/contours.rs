@@ -647,6 +647,53 @@ fn walk_chain(
     }
 }
 
+/// At a boundary pinch an open walk can enter a loop at one junction
+/// and leave at another. Extract cycles reachable from mixed endpoints
+/// first, before the order of open starts can cut them into separate paths.
+fn extract_pinch_cycles(
+    scratch: &mut ContourScratch,
+    roots: &mut [TopoVertex],
+    budget: &mut Budget,
+    emit: &mut impl FnMut(&[[f64; 2]]),
+) -> Result<(), Error> {
+    roots.sort_unstable();
+    let mut path: Vec<usize> = Vec::new();
+    // The cancellation mask has already been copied to visited. Reuse it
+    // as the DFS explored set. Only cycle edges stay visited for chaining.
+    let explored = &mut scratch.canceled;
+    let active = &mut scratch.junctions;
+    active.clear();
+    for &root in roots.iter() {
+        let mut v = root;
+        loop {
+            let slots = &scratch.adjacency[&v];
+            if let Some(&i) = slots.as_slice().iter().find(|&&i| !explored[i]) {
+                explored[i] = true;
+                if slots.in_degree > 1 || v == root {
+                    active.insert(v, path.len());
+                }
+                path.push(i);
+                v = scratch.segs[i].v;
+                if let Some(&start) = active.get(&v) {
+                    scratch.pts.clear();
+                    for edge in path.drain(start..) {
+                        scratch.visited[edge] = true;
+                        let seg = &scratch.segs[edge];
+                        active.remove(&seg.u);
+                        scratch.pts.push(seg.pu);
+                    }
+                    emit_closed(&scratch.pts, &mut scratch.ring, budget, emit)?;
+                }
+            } else {
+                let Some(i) = path.pop() else { break };
+                v = scratch.segs[i].u;
+                active.remove(&v);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn chain_segments(
     scratch: &mut ContourScratch,
     budget: &mut Budget,
@@ -658,13 +705,18 @@ pub(crate) fn chain_segments(
     // Pass 1: open polylines anchored at vertices with excess outgoing half-edges
     // (`out_deg > in_deg`), sorted deterministically by topological vertex.
     scratch.open_starts.clear();
+    let mut pinches = Vec::new();
     for (&v, slots) in &scratch.adjacency {
+        if slots.out_degree != slots.in_degree && slots.out_degree.min(slots.in_degree) > 0 {
+            pinches.push(v);
+        }
         if slots.out_degree > slots.in_degree {
             scratch
                 .open_starts
                 .push((v, slots.out_degree - slots.in_degree));
         }
     }
+    extract_pinch_cycles(scratch, &mut pinches, budget, emit)?;
     scratch.open_starts.sort_unstable_by_key(|&(v, _)| v);
 
     let open_count = scratch.open_starts.len();
