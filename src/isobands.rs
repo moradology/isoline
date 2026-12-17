@@ -205,20 +205,6 @@ pub(crate) fn collect<T: Scalar>(
 
             let edge_pt = |side: CellEdge, z| side.crossing(grid, c, r, corners, z, lo);
 
-            // Orient the lower and upper isolines in opposite directions to bound [lo, hi).
-            for (z, above) in [(lo, above_lo), (hi, above_hi)] {
-                let [tl_bit, tr_bit, br_bit, bl_bit] = above.map(u8::from);
-                let mask = (tl_bit << 3) | (tr_bit << 2) | (br_bit << 1) | bl_bit;
-                level_segments(mask, corners, z, |a, b| {
-                    let (from, to) = if z == lo { (a, b) } else { (b, a) };
-                    let (u, pu, gu) = edge_pt(from, z);
-                    let (v, pv, gv) = edge_pt(to, z);
-                    scratch.push_seg(u, v, pu, pv, gu, gv);
-                });
-            }
-
-            // Emit cell-perimeter segments ONLY on domain or nodata boundaries
-            // (shared interior edges between valid cells cancel identically!).
             let boundary_sides = [
                 (
                     CellEdge::Top,
@@ -254,6 +240,45 @@ pub(crate) fn collect<T: Scalar>(
                 ),
             ];
 
+            // Orient the lower and upper isolines in opposite directions to bound [lo, hi).
+            for (z, above) in [(lo, above_lo), (hi, above_hi)] {
+                let [tl_bit, tr_bit, br_bit, bl_bit] = above.map(u8::from);
+                let mask = (tl_bit << 3) | (tr_bit << 2) | (br_bit << 1) | bl_bit;
+                level_segments(mask, corners, z, |a, b| {
+                    let (from, to) = if z == lo { (a, b) } else { (b, a) };
+                    let (u, pu, gu) = edge_pt(from, z);
+                    let (v, pv, gv) = edge_pt(to, z);
+                    // A threshold chord can round onto a cell side and cover
+                    // only part of the other threshold's chord (or vice versa).
+                    // Node it at the other crossing so opposite pieces cancel
+                    // by key, even when contributed by different rows.
+                    if u != v && (pu[0] == pv[0] || pu[1] == pv[1]) {
+                        let other = if z == lo { hi } else { lo };
+                        let cutoff = if z == lo { 2 } else { 1 };
+                        for (side, _, (x, y), _, s0, s1) in boundary_sides {
+                            if (s0 < cutoff) == (s1 < cutoff) {
+                                continue;
+                            }
+                            let axis =
+                                usize::from(matches!(side, CellEdge::Top | CellEdge::Bottom));
+                            if pu[axis] != pv[axis] || pu[axis] != grid.node_xy(x, y)[axis] {
+                                continue;
+                            }
+                            let (m, pm, gm) = edge_pt(side, other);
+                            let i = 1 - axis;
+                            if pu[i].min(pv[i]) < pm[i] && pm[i] < pu[i].max(pv[i]) {
+                                scratch.push_seg(u, m, pu, pm, gu, gm);
+                                scratch.push_seg(m, v, pm, pv, gm, gv);
+                                return;
+                            }
+                        }
+                    }
+                    scratch.push_seg(u, v, pu, pv, gu, gv);
+                });
+            }
+
+            // Emit cell-perimeter segments ONLY on domain or nodata boundaries
+            // (shared interior edges between valid cells cancel identically!).
             for (side, is_border, (c0, r0), (c1, r1), s0, s1) in boundary_sides {
                 if !is_border || (s0 == 0 && s1 == 0) || (s0 == 2 && s1 == 2) {
                     continue;
