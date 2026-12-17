@@ -4,7 +4,8 @@
 //! Build one [`Layer`] per output layer, push clipped line or polygon features into it, and
 //! serialize with [`encode_tile`] (or [`encode_tile_into`] to reuse an output buffer).
 //!
-//! Features can be pushed either in tile space (Y-down, `[0, extent]`) via
+//! Use [`Layer::in_world`] to validate a shared bbox once and push extractor outputs
+//! directly with [`WorldLayer::push`]. Raw features can also be pushed either in tile space (Y-down, `[0, extent]`) via
 //! [`Layer::push_lines`] / [`Layer::push_polygons`], or directly in north-up world
 //! coordinates via [`Layer::push_lines_in_bbox`] / [`Layer::push_polygons_in_bbox`], which
 //! map world coordinates into tile space on the fly with zero intermediate allocations.
@@ -639,29 +640,56 @@ mod private {
 /// Extractor output that [`WorldLayer::push`] can encode as one MVT feature.
 ///
 /// Implemented for [`Contour`] (linestrings), [`Isoband`] and [`ClassPolygons`]
-/// (polygons). Sealed: it cannot be implemented outside this crate.
+/// (polygons), as well as slices of lines or polygons and references to these types.
+///
+/// This trait is sealed. Only the geometry types supported by this crate can implement it.
+///
+/// ```compile_fail
+/// struct Custom;
+/// impl isoline::mvt::Geometry for Custom {}
+/// ```
 pub trait Geometry: private::Sealed {}
+
+impl<G: Geometry + ?Sized> private::Sealed for &G {
+    fn encode(&self, c: &private::Ctx) -> private::Encoded {
+        (**self).encode(c)
+    }
+}
+impl<G: Geometry + ?Sized> Geometry for &G {}
+
+impl private::Sealed for [Vec<[f64; 2]>] {
+    fn encode(&self, c: &private::Ctx) -> private::Encoded {
+        let g = encode_lines_with(self, c.extent, c.buffer, Some(c.xform));
+        private::Encoded(GeomType::LineString, g)
+    }
+}
+impl Geometry for [Vec<[f64; 2]>] {}
+
+impl private::Sealed for [Polygon] {
+    fn encode(&self, c: &private::Ctx) -> private::Encoded {
+        let g = encode_polygons_with(self, c.extent, c.buffer, Some(c.xform));
+        private::Encoded(GeomType::Polygon, g)
+    }
+}
+impl Geometry for [Polygon] {}
 
 impl private::Sealed for Contour {
     fn encode(&self, c: &private::Ctx) -> private::Encoded {
-        let g = encode_lines_with(&self.lines, c.extent, c.buffer, Some(c.xform));
-        private::Encoded(GeomType::LineString, g)
+        self.lines.as_slice().encode(c)
     }
 }
 impl Geometry for Contour {}
 
 impl private::Sealed for Isoband {
     fn encode(&self, c: &private::Ctx) -> private::Encoded {
-        let g = encode_polygons_with(&self.polygons, c.extent, c.buffer, Some(c.xform));
-        private::Encoded(GeomType::Polygon, g)
+        self.polygons.as_slice().encode(c)
     }
 }
 impl Geometry for Isoband {}
 
 impl private::Sealed for ClassPolygons {
     fn encode(&self, c: &private::Ctx) -> private::Encoded {
-        let g = encode_polygons_with(&self.polygons, c.extent, c.buffer, Some(c.xform));
-        private::Encoded(GeomType::Polygon, g)
+        self.polygons.as_slice().encode(c)
     }
 }
 impl Geometry for ClassPolygons {}

@@ -95,7 +95,7 @@ fn grid_dimension_validation_returns_typed_errors() {
         }
     );
     assert_eq!(
-        CellGrid::new(bbox, 0, 0, Vec::new()).unwrap_err(),
+        CellGrid::new(bbox, 0, 0, Vec::<f64>::new()).unwrap_err(),
         GridError::TooSmall {
             width: 0,
             height: 0,
@@ -114,7 +114,7 @@ fn grid_dimension_validation_returns_typed_errors() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(
-            CellGrid::new(bbox, usize::MAX, 1, Vec::new()).unwrap_err(),
+            CellGrid::new(bbox, usize::MAX, 1, Vec::<f64>::new()).unwrap_err(),
             GridError::TooLarge {
                 width: usize::MAX,
                 height: 1
@@ -122,12 +122,12 @@ fn grid_dimension_validation_returns_typed_errors() {
         );
         let i32_limit = i32::MAX as usize + 1;
         assert!(matches!(
-            CellGrid::new(bbox, i32_limit, 1, Vec::new()),
+            CellGrid::new(bbox, i32_limit, 1, Vec::<f64>::new()),
             Err(GridError::TooLarge { .. })
         ));
         // Node grids accept the full u32 range (this one fails on length instead).
         assert!(matches!(
-            NodeGrid::vertices(bbox, i32_limit, 2, Vec::new()),
+            NodeGrid::vertices(bbox, i32_limit, 2, Vec::<f64>::new()),
             Err(GridError::LengthMismatch { .. })
         ));
     }
@@ -215,7 +215,7 @@ fn f32_grids_match_f64_extraction_without_conversion_copy() {
     let f64_vals: Vec<f64> = f32_vals.iter().map(|&v| f64::from(v)).collect();
     let bbox = Bbox::new(0.0, 0.0, 100.0, 100.0);
 
-    let g32 = NodeGrid::vertices_f32(bbox, 3, 3, &f32_vals).unwrap();
+    let g32 = NodeGrid::vertices(bbox, 3, 3, &f32_vals).unwrap();
     let g64 = NodeGrid::vertices(bbox, 3, 3, &f64_vals).unwrap();
     assert!(matches!(g32.raster.values, Cow::Borrowed(_)));
     assert_eq!(g32.bbox(), bbox);
@@ -226,14 +226,14 @@ fn f32_grids_match_f64_extraction_without_conversion_copy() {
         g64.isobands(&[0.0, 5.0, 15.0]).unwrap()
     );
 
-    let pc32 = NodeGrid::pixel_centers_f32(bbox, 3, 3, f32_vals.clone()).unwrap();
+    let pc32 = NodeGrid::pixel_centers(bbox, 3, 3, f32_vals.clone()).unwrap();
     let pc64 = NodeGrid::pixel_centers(bbox, 3, 3, f64_vals.clone()).unwrap();
     assert_eq!(
         pc32.contours(&[5.0]).unwrap(),
         pc64.contours(&[5.0]).unwrap()
     );
 
-    let c32 = CellGrid::from_f32(bbox, 3, 3, &f32_vals).unwrap();
+    let c32 = CellGrid::new(bbox, 3, 3, &f32_vals).unwrap();
     let c64 = CellGrid::new(bbox, 3, 3, &f64_vals).unwrap();
     assert!(matches!(c32.raster.values, Cow::Borrowed(_)));
     assert_eq!(c32.finite_min_max(), Some((0.0, 10.0)));
@@ -454,7 +454,7 @@ fn levels_every_caps_level_count_without_allocating() {
 fn validity_borrows_both_buffers_and_filters_before_range_reduction() {
     let values = [-9.25f32, 1., 2., 103., f32::NAN, f32::INFINITY];
     let mask = [255, 1, 2, 0, 1, 1];
-    let grid = NodeGrid::vertices_f32([0., 0., 2., 1.], 3, 2, &values)
+    let grid = NodeGrid::vertices([0., 0., 2., 1.], 3, 2, &values)
         .unwrap()
         .with_validity(&mask)
         .unwrap()
@@ -492,4 +492,26 @@ fn masks_must_cover_exactly_one_byte_per_sample() {
 #[test]
 fn default_bbox_is_zero() {
     assert_eq!(Bbox::default(), [0.0; 4]);
+}
+
+#[test]
+fn constructors_infer_sample_type_from_input() {
+    let bbox = [0., 0., 1., 1.];
+    let samples = vec![1_f32; 4];
+    macro_rules! check {
+        ($values:expr, $scalar:ty) => {{
+            let centers = NodeGrid::pixel_centers(bbox, 2, 2, $values).unwrap();
+            let vertices = NodeGrid::vertices(bbox, 2, 2, $values).unwrap();
+            let cells = CellGrid::new(bbox, 2, 2, $values).unwrap();
+            for values in [centers.values(), vertices.values(), cells.values()] {
+                assert_eq!(size_of_val(values), 4 * size_of::<$scalar>());
+            }
+        }};
+    }
+    check!(&samples, f32);
+    check!(samples.clone(), f32);
+    check!(&[1_f32; 4], f32);
+    check!(samples.as_slice(), f32);
+    check!(&[1_f64; 4][..], f64);
+    check!(vec![1.0; 4], f64);
 }

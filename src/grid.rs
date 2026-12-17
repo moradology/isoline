@@ -658,15 +658,13 @@ impl<'a, T: Scalar> Raster<'a, T> {
 /// cannot fail on a malformed grid.
 ///
 /// Input values may be borrowed (`&[T]`, `&Vec<T>`, `&[T; N]`) or owned (`Vec<T>`, `Box<[T]>`,
-/// `Cow<[T]>`) via [`GridValues`]. Use [`pixel_centers_f32`](Self::pixel_centers_f32) /
-/// [`vertices_f32`](Self::vertices_f32) to work directly on `f32` rasters without copying
-/// into `f64`.
+/// `Cow<[T]>`) via [`GridValues`]. The buffer determines the scalar type (`f32` or `f64`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeGrid<'a, T: Scalar = f64> {
     pub(crate) raster: Raster<'a, T>,
 }
 
-impl<'a> NodeGrid<'a, f64> {
+impl<'a, T: Scalar + 'a> NodeGrid<'a, T> {
     /// Nodes at pixel centres of a `width x height` raster covering
     /// `bbox = [min_x, min_y, max_x, max_y]` (GDAL's `(col + 0.5, row + 0.5)` convention).
     ///
@@ -676,7 +674,7 @@ impl<'a> NodeGrid<'a, f64> {
         bbox: impl Into<Bbox>,
         width: usize,
         height: usize,
-        values: impl GridValues<'a, f64>,
+        values: impl GridValues<'a, T>,
     ) -> Result<Self, GridError> {
         let raster = Raster::new(
             Layout::PixelCenters,
@@ -698,7 +696,7 @@ impl<'a> NodeGrid<'a, f64> {
         bbox: impl Into<Bbox>,
         width: usize,
         height: usize,
-        values: impl GridValues<'a, f64>,
+        values: impl GridValues<'a, T>,
     ) -> Result<Self, GridError> {
         let raster = Raster::new(
             Layout::Vertices,
@@ -709,47 +707,7 @@ impl<'a> NodeGrid<'a, f64> {
         )?;
         Ok(Self { raster })
     }
-}
 
-impl<'a> NodeGrid<'a, f32> {
-    /// Like [`NodeGrid::pixel_centers`], backed directly by `f32` values (widened on the fly
-    /// during extraction, avoiding an `f32 -> f64` copy).
-    pub fn pixel_centers_f32(
-        bbox: impl Into<Bbox>,
-        width: usize,
-        height: usize,
-        values: impl GridValues<'a, f32>,
-    ) -> Result<Self, GridError> {
-        let raster = Raster::new(
-            Layout::PixelCenters,
-            bbox.into(),
-            width,
-            height,
-            values.into_cow(),
-        )?;
-        Ok(Self { raster })
-    }
-
-    /// Like [`NodeGrid::vertices`], backed directly by `f32` values (widened on the fly during
-    /// extraction, avoiding an `f32 -> f64` copy).
-    pub fn vertices_f32(
-        bbox: impl Into<Bbox>,
-        width: usize,
-        height: usize,
-        values: impl GridValues<'a, f32>,
-    ) -> Result<Self, GridError> {
-        let raster = Raster::new(
-            Layout::Vertices,
-            bbox.into(),
-            width,
-            height,
-            values.into_cow(),
-        )?;
-        Ok(Self { raster })
-    }
-}
-
-impl<'a, T: Scalar> NodeGrid<'a, T> {
     /// Number of nodes per row.
     #[inline]
     pub fn width(&self) -> usize {
@@ -1001,14 +959,14 @@ impl<'a, T: Scalar> NodeGrid<'a, T> {
 /// values outside the representable `i64` range `[i64::MIN as f64, 2^63)`) mark nodata.
 /// Construction validates everything once.
 ///
-/// Use [`CellGrid::from_f32`] to work directly on `f32` rasters without copying into `f64`.
+/// Both `f32` and `f64` buffers are accepted without conversion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellGrid<'a, T: Scalar = f64> {
     /// Origin is the `(0, 0)` pixel **corner** (`min_x`, `max_y`).
     pub(crate) raster: Raster<'a, T>,
 }
 
-impl<'a> CellGrid<'a, f64> {
+impl<'a, T: Scalar + 'a> CellGrid<'a, T> {
     /// A `width x height` raster of pixels covering `bbox = [min_x, min_y, max_x, max_y]`.
     ///
     /// Requires a non-empty grid (a single row or column is fine) and a finite bbox with
@@ -1017,28 +975,12 @@ impl<'a> CellGrid<'a, f64> {
         bbox: impl Into<Bbox>,
         width: usize,
         height: usize,
-        values: impl GridValues<'a, f64>,
+        values: impl GridValues<'a, T>,
     ) -> Result<Self, GridError> {
         let raster = Raster::new(Layout::Cells, bbox.into(), width, height, values.into_cow())?;
         Ok(Self { raster })
     }
-}
 
-impl<'a> CellGrid<'a, f32> {
-    /// Like [`CellGrid::new`], backed directly by `f32` values (widened on the fly during
-    /// extraction, avoiding an `f32 -> f64` copy).
-    pub fn from_f32(
-        bbox: impl Into<Bbox>,
-        width: usize,
-        height: usize,
-        values: impl GridValues<'a, f32>,
-    ) -> Result<Self, GridError> {
-        let raster = Raster::new(Layout::Cells, bbox.into(), width, height, values.into_cow())?;
-        Ok(Self { raster })
-    }
-}
-
-impl<'a, T: Scalar> CellGrid<'a, T> {
     /// Number of pixels per row.
     #[inline]
     pub fn width(&self) -> usize {

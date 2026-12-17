@@ -58,13 +58,13 @@ impl Dem {
                 *v = f32::NAN;
             }
         }
-        let grid = NodeGrid::pixel_centers_f32(BBOX, self.side, self.side, copy).unwrap();
+        let grid = NodeGrid::pixel_centers(BBOX, self.side, self.side, copy).unwrap();
         let contours = grid.contours(&LEVELS).unwrap();
         contours.iter().flat_map(|c| &c.lines).map(Vec::len).sum()
     }
 
     pub fn borrowed(&self) -> usize {
-        let grid = NodeGrid::pixel_centers_f32(BBOX, self.side, self.side, &self.values)
+        let grid = NodeGrid::pixel_centers(BBOX, self.side, self.side, &self.values)
             .unwrap()
             .with_nodata(NODATA);
         let mut vertices = 0;

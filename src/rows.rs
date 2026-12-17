@@ -278,7 +278,7 @@ mod tests {
         let bbox = Bbox::new(0.0, 0.0, 2.0, 5.0);
         let values: Vec<f32> = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
         let limits = Limits::default().with_max_edges(1);
-        let whole = NodeGrid::pixel_centers_f32(bbox, 2, 5, values.as_slice())
+        let whole = NodeGrid::pixel_centers(bbox, 2, 5, values.as_slice())
             .unwrap()
             .isobands_with_limits(&[1.0, 2.0], limits);
         let mut stream =
@@ -330,7 +330,7 @@ mod tests {
             let Features::Isobands(bands) = stream(Operation::Isobands(breaks.to_vec())) else {
                 unreachable!()
             };
-            let grid = NodeGrid::pixel_centers_f32(bbox, w, h, &values).unwrap();
+            let grid = NodeGrid::pixel_centers(bbox, w, h, &values).unwrap();
             let wide = values.iter().copied().map(f64::from).collect::<Vec<_>>();
             let grid64 = NodeGrid::pixel_centers(bbox, w, h, wide).unwrap();
             assert_eq!(lines, grid.contours(&[0.]).unwrap());
