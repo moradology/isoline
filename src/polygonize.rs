@@ -78,13 +78,47 @@ pub(crate) fn collect<T: Scalar>(
 
     Ok(())
 }
+
+// Outgoing edges mark transitions out of this class around the four
+// incident pixels. At most two are possible (diagonally opposite pixels).
+// usize::MAX cannot be an index in the edge vector.
+struct EdgeSlots([usize; 2]);
+
+impl Default for EdgeSlots {
+    fn default() -> Self {
+        Self([usize::MAX; 2])
+    }
+}
+
+impl EdgeSlots {
+    fn push(&mut self, idx: usize) -> Result<(), Error> {
+        let slot = self
+            .0
+            .iter_mut()
+            .find(|i| **i == usize::MAX)
+            .ok_or(Error::Topology(
+                "more than two outgoing edges at a pixel corner",
+            ))?;
+        *slot = idx;
+        Ok(())
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self.0 {
+            [usize::MAX, _] => &[],
+            [_, usize::MAX] => &self.0[..1],
+            _ => &self.0,
+        }
+    }
+}
+
 pub(crate) fn finish<T: Scalar>(
     grid: &Raster<'_, T>,
     by_class: Edges,
     budget: &mut Budget,
 ) -> Result<Vec<ClassPolygons>, Error> {
     let mut out = Vec::with_capacity(by_class.len());
-    let mut out_adj: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+    let mut out_adj: HashMap<[u32; 2], EdgeSlots> = HashMap::new();
     let mut visited: Vec<bool> = Vec::new();
     let mut corner_loop: Vec<[u32; 2]> = Vec::new();
     let mut junctions: HashMap<[u32; 2], usize> = HashMap::new();
@@ -102,7 +136,7 @@ pub(crate) fn finish<T: Scalar>(
             out_adj.clear();
         }
         for (idx, &(u, _)) in edges.iter().enumerate() {
-            out_adj.entry(u).or_default().push(idx);
+            out_adj.entry(u).or_default().push(idx)?;
         }
 
         visited.clear();
@@ -166,7 +200,7 @@ pub(crate) fn finish<T: Scalar>(
             // Only corners with multiple outgoing edges can recur on the active walk.
             junctions.clear();
             while cur_v != start_v {
-                let Some(cands) = out_adj.get(&cur_v) else {
+                let Some(cands) = out_adj.get(&cur_v).map(EdgeSlots::as_slice) else {
                     break;
                 };
                 if cands.len() > 1 {

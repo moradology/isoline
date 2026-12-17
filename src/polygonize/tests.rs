@@ -300,3 +300,14 @@ fn large_background_with_many_small_classes() {
         }
     }
 }
+
+#[test]
+fn pixel_corner_rejects_a_third_edge_without_losing_either_candidate() {
+    let mut slots = super::EdgeSlots::default();
+    slots.push(0).unwrap();
+    assert_eq!(slots.as_slice(), &[0]);
+    slots.push(8).unwrap();
+    assert_eq!(slots.as_slice(), &[0, 8]);
+    assert!(matches!(slots.push(9), Err(Error::Topology(_))));
+    assert_eq!(slots.as_slice(), &[0, 8]);
+}

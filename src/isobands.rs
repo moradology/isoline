@@ -22,10 +22,58 @@ struct DirSeg {
     gv: [f64; 2],
 }
 
+#[derive(Default)]
+enum OutEdges {
+    #[default]
+    Empty,
+    One(usize),
+    Two([usize; 2]),
+    Many(Vec<usize>),
+}
+
+impl OutEdges {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Empty => &[],
+            Self::One(i) => std::slice::from_ref(i),
+            Self::Two(pair) => pair,
+            Self::Many(edges) => edges,
+        }
+    }
+
+    fn push(&mut self, idx: usize) {
+        match self {
+            Self::Empty => *self = Self::One(idx),
+            Self::One(i) => *self = Self::Two([*i, idx]),
+            Self::Two([i, j]) => *self = Self::Many(vec![*i, *j, idx]),
+            Self::Many(edges) => edges.push(idx),
+        }
+    }
+
+    // Cancellation must retain Vec::swap_remove order for turn tie-breaking.
+    fn swap_remove(&mut self, pos: usize) -> usize {
+        if let Self::Many(edges) = self {
+            let removed = edges.swap_remove(pos);
+            if let &[i, j] = edges.as_slice() {
+                *self = Self::Two([i, j]);
+            }
+            return removed;
+        }
+        let edges = self.as_slice();
+        let removed = edges[pos];
+        *self = if edges.len() == 2 {
+            Self::One(edges[1 - pos])
+        } else {
+            Self::Empty
+        };
+        removed
+    }
+}
+
 pub(crate) struct BandScratch {
     segs: Vec<DirSeg>,
     canceled: Vec<bool>,
-    out_adj: HashMap<TopoVertex, Vec<usize>>,
+    out_adj: HashMap<TopoVertex, OutEdges>,
     visited: Vec<bool>,
     charged: usize,
 }
@@ -66,10 +114,13 @@ impl BandScratch {
         // domain/nodata border or shared cell edge in the opposite direction) so zero-width
         // spikes never attach to adjacent polygons.
         if let Some(rev_list) = self.out_adj.get_mut(&v)
-            && let Some(pos) = rev_list.iter().position(|&idx| self.segs[idx].v == u)
+            && let Some(pos) = rev_list
+                .as_slice()
+                .iter()
+                .position(|&idx| self.segs[idx].v == u)
         {
             let rev_idx = rev_list.swap_remove(pos);
-            if rev_list.is_empty() {
+            if rev_list.as_slice().is_empty() {
                 self.out_adj.remove(&v);
             }
             if rev_idx + 1 == self.segs.len() {
@@ -478,7 +529,7 @@ fn trace_closed_rings(scratch: &mut BandScratch) -> Vec<TracedRing> {
         junctions.clear();
 
         while cur_v != start_v {
-            let Some(cands) = out_adj.get(&cur_v) else {
+            let Some(cands) = out_adj.get(&cur_v).map(OutEdges::as_slice) else {
                 break;
             };
             if cands.len() > 1 {
