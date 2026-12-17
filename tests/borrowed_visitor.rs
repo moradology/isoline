@@ -89,7 +89,7 @@ fn masked_saddles_rings_voids_and_chunk_boundaries_match_owned_nan() {
                 }
             })
             .collect();
-        let grid = NodeGrid::pixel_centers_f32(BBOX, w, h, &values)
+        let grid = NodeGrid::pixel_centers(BBOX, w, h, &values)
             .unwrap()
             .with_nodata(-9999.)
             .with_validity(&mask)
@@ -110,7 +110,7 @@ fn masked_saddles_rings_voids_and_chunk_boundaries_match_owned_nan() {
             &NodeGrid::vertices(BBOX, w, h, normalized.clone()).unwrap(),
             &mut scratch,
         );
-        let cells = CellGrid::from_f32(BBOX, w, h, &values)
+        let cells = CellGrid::new(BBOX, w, h, &values)
             .unwrap()
             .with_nodata(-9999.)
             .with_validity(&mask)

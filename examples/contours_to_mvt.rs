@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 2. Construct validated grids (vertex-aligned for contours/isobands, cells for polygonize).
-    let dem = NodeGrid::vertices_f32(bbox, n, n, &elevation)?;
+    let dem = NodeGrid::vertices(bbox, n, n, &elevation)?;
     let (min_z, max_z) = dem.finite_min_max().expect("synthetic DEM is finite");
     println!(
         "DEM range: {min_z:.2} .. {max_z:.2} over bbox {}",
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let levels = [20.0, 40.0, 60.0, 80.0];
     let contours = dem.contours(&levels)?;
     let bands = dem.isobands(&[0.0, 20.0, 40.0, 60.0, 80.0, 120.0])?;
-    let classes = CellGrid::from_f32(bbox, n, n, &land_class)?.polygonize()?;
+    let classes = CellGrid::new(bbox, n, n, &land_class)?.polygonize()?;
 
     println!(
         "Extracted {} contour levels, {} isobands, {} polygonized classes",
@@ -47,21 +47,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Encode all three layers directly from world coordinates with zero intermediate copies.
     let mut contour_layer = Layer::new("contours")?;
+    let mut world = contour_layer.in_world(dem.bbox())?;
     for (idx, contour) in contours.iter().enumerate() {
-        contour_layer.push_lines_in_bbox(
-            Some(idx as u64 + 1),
-            &contour.lines,
-            dem.bbox(),
+        world.push(
+            idx as u64 + 1,
+            contour,
             [("elevation", Value::from(contour.level))],
         );
     }
 
     let mut band_layer = Layer::new("isobands")?;
+    let mut world = band_layer.in_world(dem.bbox())?;
     for (idx, band) in bands.iter().enumerate() {
-        band_layer.push_polygons_in_bbox(
-            Some(idx as u64 + 1),
-            &band.polygons,
-            dem.bbox(),
+        world.push(
+            idx as u64 + 1,
+            band,
             [
                 ("lower", Value::from(band.lower)),
                 ("upper", Value::from(band.upper)),
@@ -70,13 +70,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut class_layer = Layer::new("classes")?;
+    let mut world = class_layer.in_world(dem.bbox())?;
     for cls in &classes {
-        class_layer.push_polygons_in_bbox(
-            None,
-            &cls.polygons,
-            dem.bbox(),
-            [("class", Value::from(cls.class))],
-        );
+        world.push(None, cls, [("class", Value::from(cls.class))]);
     }
 
     let mut tile = Vec::new();

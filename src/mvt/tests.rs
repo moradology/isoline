@@ -1114,6 +1114,13 @@ fn in_world_matches_push_in_bbox_for_all_geometry_kinds() {
     assert!(w.push(5u64, &band, []));
     assert!(w.push(None, &class, []));
     assert_eq!(actual, expected);
+
+    let mut slices = Layer::new("l").unwrap();
+    let mut w = slices.in_world(Bbox::from(bbox)).unwrap();
+    assert!(w.push(None, contour.lines.as_slice(), [("a", Value::from(1))]));
+    assert!(w.push(Some(5), band.polygons.as_slice(), []));
+    assert!(w.push(None, &&class, []));
+    assert_eq!(encode_tile(&[slices]), encode_tile(&[expected]));
 }
 
 #[test]

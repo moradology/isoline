@@ -257,7 +257,7 @@ fn edge_budget_aborts_huge_grid_and_classification_matches_reference() {
     let board: Vec<f32> = (0..side * side)
         .map(|i| ((i / side + i % side) % 2) as f32)
         .collect();
-    let big = CellGrid::from_f32([0.0, 0.0, 1.0, 1.0], side, side, &board[..]).unwrap();
+    let big = CellGrid::new([0.0, 0.0, 1.0, 1.0], side, side, &board[..]).unwrap();
     let err = big
         .polygonize_with_limits(Limits::UNLIMITED.with_max_edges(64))
         .unwrap_err();

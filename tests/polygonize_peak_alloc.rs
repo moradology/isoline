@@ -31,7 +31,7 @@ fn edge_budget_abort_does_not_allocate_full_grid_class_table() {
     let board: Vec<f32> = (0..side * side)
         .map(|i| ((i / side + i % side) % 2) as f32)
         .collect();
-    let grid = CellGrid::from_f32([0.0, 0.0, 1.0, 1.0], side, side, &board[..]).unwrap();
+    let grid = CellGrid::new([0.0, 0.0, 1.0, 1.0], side, side, &board[..]).unwrap();
 
     let base = LIVE.load(Ordering::SeqCst);
     PEAK.store(base, Ordering::SeqCst);
