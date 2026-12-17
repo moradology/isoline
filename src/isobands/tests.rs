@@ -871,3 +871,26 @@ fn exhaustive_isoband_cell_and_pair_topology() {
         check_grid(2, 3, &vals);
     }
 }
+
+#[test]
+fn outgoing_edges_preserve_swap_order_across_overflow() {
+    assert_eq!(size_of::<OutEdges>(), size_of::<Vec<usize>>());
+    let mut edges = OutEdges::default();
+    edges.push(7);
+    assert!(matches!(edges, OutEdges::One(7)));
+    edges.push(3);
+    assert!(matches!(edges, OutEdges::Two([7, 3])));
+    edges.push(9);
+    assert!(matches!(edges, OutEdges::Many(_)));
+    edges.push(4);
+    assert_eq!(edges.swap_remove(1), 3);
+    assert_eq!(edges.as_slice(), &[7, 4, 9]);
+    assert_eq!(edges.swap_remove(0), 7);
+    assert!(matches!(edges, OutEdges::Two([9, 4])));
+    assert_eq!(edges.swap_remove(0), 9);
+    assert_eq!(edges.as_slice(), &[4]);
+    edges.push(5);
+    assert_eq!(edges.swap_remove(1), 5);
+    assert_eq!(edges.swap_remove(0), 4);
+    assert!(edges.as_slice().is_empty());
+}
